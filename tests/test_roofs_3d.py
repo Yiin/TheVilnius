@@ -414,6 +414,17 @@ class BuildTest(unittest.TestCase):
         n = used["nrm"].astype(float) / 32767
         self.assertTrue((np.abs(n) <= 1.0).all())
 
+    def test_mesh_items_carry_the_header_origin_and_a_bounding_radius(self):
+        for item in (i for i in self.index["items"] if i["kind"] == "roof-mesh"):
+            header, _, vertices, _ = rf.unpack_leaf((self.out / item["key"]).read_bytes())
+            self.assertEqual(item["origin"], list(header["origin"]))
+            self.assertEqual(len(item["origin"]), 3)
+            farthest = float(np.sqrt((vertices["pos"].astype(float) ** 2).sum(axis=1).max()))
+            self.assertAlmostEqual(item["radius"], farthest, delta=0.001)
+            self.assertGreater(item["radius"], 0)
+        for item in (i for i in self.index["items"] if i["kind"] == "roof-meta"):
+            self.assertNotIn("origin", item)
+
     def test_index_entries_have_key_bytes_and_sha256(self):
         kinds = sorted(i["kind"] for i in self.index["items"])
         self.assertEqual(kinds, ["roof-mesh", "roof-meta"])

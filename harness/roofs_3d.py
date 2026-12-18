@@ -369,7 +369,7 @@ def pack_leaf(items, frame, datum_m, leaf_node, mode, offset=0.0):
     """Pack matched buildings of one leaf: VT36 vertices (deduplicated), uint32 indices, building table.
 
     `items` hold `tri` triangle vertex arrays in lon/lat/z (k, 3, 3), their `normal` (k, 3) in the E, N, up frame, and
-    the finish decisions. Returns (file bytes, building rows for the JSON, triangle count).
+    the finish decisions. Returns (file bytes, building rows for the JSON, triangle count, origin xyz float64, bounding radius in metres).
     """
     tris, rows, specs = [], [], []
     for it in items:
@@ -383,7 +383,7 @@ def pack_leaf(items, frame, datum_m, leaf_node, mode, offset=0.0):
         n = it["normal"]
         specs.append(np.stack([n[:, 0], n[:, 2], -n[:, 1]], axis=1))
     if not items:
-        return b"", [], 0
+        return b"", [], 0, None, 0.0
     allv = np.concatenate([t.reshape(-1, 3) for t in tris])
     origin = (allv.min(axis=0) + allv.max(axis=0)) / 2
     count = sum(len(t) for t in tris)
@@ -419,7 +419,9 @@ def pack_leaf(items, frame, datum_m, leaf_node, mode, offset=0.0):
         for key, first, size, it in table)
     header = HEADER.pack(MAGIC, VERSION, VT36.itemsize, len(vertices), len(indices), len(table), leaf_node, 0,
                          float(origin[0]), float(origin[1]), float(origin[2]), 0)
-    return header + building_bytes + vertices.tobytes() + indices.tobytes(), table, count
+    pos = vertices["pos"].astype(np.float64)
+    radius = float(np.sqrt((pos * pos).sum(axis=1).max())) if len(pos) else 0.0
+    return header + building_bytes + vertices.tobytes() + indices.tobytes(), table, count, origin, radius
 
 
 def unpack_leaf(data):
@@ -531,7 +533,7 @@ def build_roofs(cache, out=None, *, config=None, district=None, bbox=None, offli
             covered.add(fp["id"])
         if not packed:
             continue
-        data, _, count = pack_leaf(packed, frame, datum, lf["node"], mode, offset)
+        data, _, count, origin, radius = pack_leaf(packed, frame, datum, lf["node"], mode, offset)
         sha = hashlib.sha256(data).hexdigest()
         stem = f"roofs/leaf-{lf['node']:04d}-{sha[:16]}"
         (out / f"{stem}.bin").write_bytes(data)
@@ -540,9 +542,12 @@ def build_roofs(cache, out=None, *, config=None, district=None, bbox=None, offli
         meta_bytes = (json.dumps(meta_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
         (out / f"{stem}.json").write_bytes(meta_bytes)
         for suffix, blob, kind in ((".bin", data, "roof-mesh"), (".json", meta_bytes, "roof-meta")):
-            items.append(dict(key=f"{stem}{suffix}", kind=kind, bytes=len(blob),
-                              sha256=hashlib.sha256(blob).hexdigest(), leaf=lf["node"], buildings=len(packed),
-                              triangles=count))
+            item = dict(key=f"{stem}{suffix}", kind=kind, bytes=len(blob),
+                        sha256=hashlib.sha256(blob).hexdigest(), leaf=lf["node"], buildings=len(packed),
+                        triangles=count)
+            if kind == "roof-mesh":   # render-assets.js places the leaf from these without a header Range request
+                item.update(origin=[float(v) for v in origin], radius=round(radius, 3))
+            items.append(item)
         roof_tris, total_bytes = roof_tris + count, total_bytes + len(data)
     receipts = sorted((k, v["sha256"]) for k, v in context.records.items())
     summary = dict(
