@@ -151,14 +151,18 @@ export const HIDDEN_FEATURE_WGSL = `fn featureHidden(featureKey : u32) -> bool {
   return (hiddenFeatureBits[id >> 5u] & (1u << (id & 31u))) != 0u;
 }`;
 
-/** CPU side of the bitset: reference-counted per bit, with the dirty word range to upload. */
+/** Words per dirty block: a change uploads 256 B, not the span between the lowest and highest changed word. */
+export const HIDDEN_DIRTY_BLOCK_WORDS = 64;
+
+/** CPU side of the bitset: reference-counted per bit, with the dirty blocks to upload. */
 export function createHiddenFeatureSet(words = HIDDEN_FEATURE_WORDS) {
   const bits = new Uint32Array(words);
   const refs = new Map();   // featureId -> holders; a bit clears only when its last holder leaves
   const mask = words * 32 - 1;
-  let lo = Infinity, hi = -1, version = 0;
+  const dirty = new Set();   // block indices
+  let version = 0;
   const idOf = (key) => (key & mask) >>> 0;
-  const touch = (w) => { lo = Math.min(lo, w); hi = Math.max(hi, w); version++; };
+  const touch = (w) => { dirty.add(Math.floor(w / HIDDEN_DIRTY_BLOCK_WORDS)); version++; };
   return {
     bits,
     get version() { return version; },
@@ -178,12 +182,18 @@ export function createHiddenFeatureSet(words = HIDDEN_FEATURE_WORDS) {
       bits[id >>> 5] &= ~(1 << (id & 31));
       touch(id >>> 5);
     },
-    /** Dirty word range [first, end) since the last call, or null. */
+    /** Dirty word ranges [[first, end), ...] since the last call, adjacent blocks merged, or null. */
     takeDirty() {
-      if (hi < 0) return null;
-      const range = [lo, hi + 1];
-      lo = Infinity; hi = -1;
-      return range;
+      if (!dirty.size) return null;
+      const ranges = [];
+      for (const b of [...dirty].sort((x, y) => x - y)) {
+        const first = b * HIDDEN_DIRTY_BLOCK_WORDS, end = Math.min(words, first + HIDDEN_DIRTY_BLOCK_WORDS);
+        const last = ranges[ranges.length - 1];
+        if (last && last[1] === first) last[1] = end;
+        else ranges.push([first, end]);
+      }
+      dirty.clear();
+      return ranges;
     },
   };
 }
@@ -406,9 +416,8 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
       first = false;
       layer.version++;
     }
-    const range = hidden.takeDirty();
-    if (range) {
-      device.queue.writeBuffer(hiddenBuffer, range[0] * 4, hidden.bits, range[0], range[1] - range[0]);
+    for (const [first, end] of hidden.takeDirty() ?? []) {
+      device.queue.writeBuffer(hiddenBuffer, first * 4, hidden.bits, first, end - first);
     }
     stats.lastUploadMs = now() - t0;
   }

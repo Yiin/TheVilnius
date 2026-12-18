@@ -9,7 +9,7 @@ import {readFile} from 'node:fs/promises';
 
 import {
   chooseWanted, createHiddenFeatureSet, createRenderAssets, crownRecord, featureId, HIDDEN_FEATURE_MASK,
-  HIDDEN_FEATURE_WGSL, HIDDEN_FEATURE_WORDS, parseCrownChunk, parseRoofLeaf, parseSkyvisPage, sha256Hex,
+  HIDDEN_DIRTY_BLOCK_WORDS, HIDDEN_FEATURE_WGSL, HIDDEN_FEATURE_WORDS, parseCrownChunk, parseRoofLeaf, parseSkyvisPage, sha256Hex,
   sha256HexSync, SKYVIS_PAGE_BYTES,
 } from '../src/webgpu/engine/render-assets.js';
 import {createVramTracker} from '../src/webgpu/engine/device.js';
@@ -227,7 +227,7 @@ test('parsers read the producer layouts and reject wrong lengths', () => {
   assert.throws(() => parseSkyvisPage(new ArrayBuffer(100)), /264196/);
 });
 
-test('hidden-feature set: bit featureId & 31 of word featureId >>> 5, reference counted, dirty range', () => {
+test('hidden-feature set: bit featureId & 31 of word featureId >>> 5, reference counted, dirty blocks', () => {
   const set = createHiddenFeatureSet();
   assert.equal(set.bits.length, HIDDEN_FEATURE_WORDS);
   const key = 0xdeadbeef;
@@ -238,14 +238,20 @@ test('hidden-feature set: bit featureId & 31 of word featureId >>> 5, reference 
   assert.ok(set.has(key));
   const alias = (key ^ 0x80000000) >>> 0;   // same low 25 bits, so the same bit
   set.add(alias);
-  assert.deepEqual(set.takeDirty(), [id >>> 5, (id >>> 5) + 1]);
+  const block = Math.floor((id >>> 5) / HIDDEN_DIRTY_BLOCK_WORDS) * HIDDEN_DIRTY_BLOCK_WORDS;
+  assert.deepEqual(set.takeDirty(), [[block, block + HIDDEN_DIRTY_BLOCK_WORDS]]);
   assert.equal(set.takeDirty(), null);
   set.remove(key);
   assert.ok(set.has(key), 'bit stays while another key still holds it');
   assert.equal(set.takeDirty(), null);
   set.remove(alias);
   assert.ok(!set.has(key));
-  assert.deepEqual(set.takeDirty(), [id >>> 5, (id >>> 5) + 1]);
+  assert.deepEqual(set.takeDirty(), [[block, block + HIDDEN_DIRTY_BLOCK_WORDS]]);
+  // Far-apart keys upload two small blocks, not the span between them; neighbouring blocks merge.
+  set.add(0); set.add(HIDDEN_DIRTY_BLOCK_WORDS * 32); set.add(HIDDEN_FEATURE_MASK);
+  assert.deepEqual(set.takeDirty(), [[0, 2 * HIDDEN_DIRTY_BLOCK_WORDS], [HIDDEN_FEATURE_WORDS - HIDDEN_DIRTY_BLOCK_WORDS, HIDDEN_FEATURE_WORDS]]);
+  set.remove(0); set.remove(HIDDEN_DIRTY_BLOCK_WORDS * 32); set.remove(HIDDEN_FEATURE_MASK);
+  set.takeDirty();
   set.remove(alias);   // extra removes are harmless
   assert.ok(set.bits.every((w) => w === 0));
   assert.match(HIDDEN_FEATURE_WGSL, new RegExp(`featureKey & ${HIDDEN_FEATURE_MASK}u`));
