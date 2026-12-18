@@ -13,16 +13,16 @@
       "envelope": [[0, 0.55], [0.35, 1], [0.75, 0.8], [1, 0.3]],
       "trunk": { "length_frac": 0.97, "sections": 16, "gnarl": 0.035, "lean": 0.05, "tip_ratio": 0.12, "flare": 0.45, "radial": 10 },
       "levels": [
-        { "count": 15, "start": 0.52, "end": 0.94, "angle": [68, 98], "length_scale": 0.95, "radius_ratio": 0.2, "sections": 8, "gnarl": 0.09, "up": 0.7, "droop": 0.0, "tip_ratio": 0.18, "radial": 6 },
+        { "count": 24, "start": 0.52, "end": 0.94, "angle": [68, 98], "length_scale": 0.95, "radius_ratio": 0.2, "sections": 8, "gnarl": 0.09, "up": 0.7, "droop": 0.0, "tip_ratio": 0.18, "radial": 6 },
         { "per_m": 1.6, "start": 0.3, "end": 1.0, "angle": [35, 70], "length_ratio": 0.45, "radius_ratio": 0.5, "sections": 4, "gnarl": 0.12, "up": 0.5, "droop": 0.0, "tip_ratio": 0.2, "radial": 4 }
       ],
       "bark": { "pattern": "plates", "base": "#4d3a2c", "dark": "#2a1f19", "light": "#7a6050", "freq": [5, 1.1], "contrast": 1.4, "tile_m": 1.0, "upper": { "from_frac": 0.5, "color": "#b0653a", "light": "#d08a52" }, "twig_tint": [0.7, 0.62, 0.52] },
       "leaf": {
-        "kind": "needle_tuft", "slot": 53, "length_cm": 6, "width_mm": 1.6, "card0_m": [0.55, 0.85], "card1_m": 1.8, "min_level": 1, "t_range": [0.55, 1.0], "spread_m": 0.25,
+        "kind": "needle_tuft", "slot": 53, "length_cm": 6, "width_mm": 1.6, "card0_m": [0.83, 1.27], "card1_m": 1.8, "min_level": 1, "t_range": [0.55, 1.0], "spread_m": 0.25,
         "orient": "along", "palette": { "dark": "#1d3a22", "base": "#3c6a3a", "light": "#7aa05a", "vein": "#a8b58a" },
         "tint": [0.8, 1.0], "cluster": { "leaves": [26, 42], "angle": [18, 62] }
       },
-      "lod": { "lod0_tri_budget": 36000, "lod1_tri_budget": 3600, "leaf_cards0": 4200, "leaf_cards1": 520 }
+      "lod": { "lod0_tri_budget": 50000, "lod1_tri_budget": 5400, "leaf_cards0": 5880, "leaf_cards1": 728 }
     },
     "2": {
       "name": "spruce", "latin": "Picea abies", "common": "Norway spruce", "seed": "vilnius-spruce-2",
@@ -35,11 +35,11 @@
       ],
       "bark": { "pattern": "plates", "base": "#5b4234", "dark": "#2f221b", "light": "#8a6a55", "freq": [6, 1.8], "contrast": 1.2, "tile_m": 1.0, "twig_tint": [0.7, 0.55, 0.45] },
       "leaf": {
-        "kind": "needle_spray", "slot": 53, "length_cm": 2.0, "width_mm": 1.4, "card0_m": [0.6, 0.95], "card1_m": 2.0, "min_level": 1, "t_range": [0.15, 1.0], "spread_m": 0.15,
+        "kind": "needle_spray", "slot": 53, "length_cm": 2.0, "width_mm": 1.4, "card0_m": [0.9, 1.42], "card1_m": 2.0, "min_level": 1, "t_range": [0.15, 1.0], "spread_m": 0.15,
         "orient": "along", "palette": { "dark": "#10261a", "base": "#244a2c", "light": "#4f7a42", "vein": "#6f8f55" },
         "tint": [0.78, 1.0], "cluster": { "leaves": [300, 440], "angle": [48, 70] }
       },
-      "lod": { "lod0_tri_budget": 44000, "lod1_tri_budget": 4200, "leaf_cards0": 11000, "leaf_cards1": 900 }
+      "lod": { "lod0_tri_budget": 62000, "lod1_tri_budget": 6300, "leaf_cards0": 13750, "leaf_cards1": 1260 }
     },
     "3": {
       "name": "birch", "latin": "Betula pendula", "common": "silver birch", "seed": "vilnius-birch-3",
@@ -53,12 +53,12 @@
       ],
       "bark": { "pattern": "birch", "base": "#e8e4da", "dark": "#26211f", "light": "#f6f3ec", "freq": [2.5, 10], "contrast": 1.0, "tile_m": 1.0, "fissure_height_m": 1.4, "fissure": "#3a322c", "twig_tint": [0.42, 0.3, 0.26] },
       "leaf": {
-        "kind": "leaf", "slot": 52, "length_cm": 5.5, "width_ratio": 0.78, "card0_m": [0.4, 0.62], "card1_m": 1.7, "min_level": 2, "t_range": [0.15, 1.0], "spread_m": 0.15,
+        "kind": "leaf", "slot": 52, "length_cm": 5.5, "width_ratio": 0.78, "card0_m": [0.6, 0.93], "card1_m": 1.7, "min_level": 2, "t_range": [0.15, 1.0], "spread_m": 0.15,
         "orient": "hang", "palette": { "dark": "#3f6a24", "base": "#6a9a34", "light": "#a2c259", "vein": "#b6d070" },
         "shape": { "a": 0.55, "b": 0.8, "serration": { "amp": 0.07, "freq": 16 }, "tip": 0.0 },
         "tint": [0.82, 1.0], "cluster": { "leaves": [7, 11], "angle": [30, 62] }
       },
-      "lod": { "lod0_tri_budget": 38000, "lod1_tri_budget": 3800, "leaf_cards0": 6800, "leaf_cards1": 600 }
+      "lod": { "lod0_tri_budget": 53000, "lod1_tri_budget": 5700, "leaf_cards0": 8500, "leaf_cards1": 840 }
     },
     "4": {
       "name": "linden", "latin": "Tilia cordata", "common": "small-leaved linden", "seed": "vilnius-linden-4",
@@ -72,12 +72,12 @@
       ],
       "bark": { "pattern": "fissure", "base": "#4a3f36", "dark": "#231c17", "light": "#756456", "freq": [7, 1.0], "contrast": 1.3, "tile_m": 1.0, "twig_tint": [0.75, 0.62, 0.5] },
       "leaf": {
-        "kind": "leaf", "slot": 52, "length_cm": 7, "width_ratio": 0.92, "card0_m": [0.45, 0.7], "card1_m": 2.2, "min_level": 2, "t_range": [0.2, 1.0], "spread_m": 0.2,
+        "kind": "leaf", "slot": 52, "length_cm": 7, "width_ratio": 0.92, "card0_m": [0.68, 1.05], "card1_m": 2.2, "min_level": 2, "t_range": [0.2, 1.0], "spread_m": 0.2,
         "orient": "random", "palette": { "dark": "#2f5a22", "base": "#55883a", "light": "#8fb257", "vein": "#a7c26e" },
         "shape": { "a": 0.4, "b": 0.9, "serration": { "amp": 0.05, "freq": 20 }, "tip": 0.12 },
         "tint": [0.8, 1.0], "cluster": { "leaves": [5, 8], "angle": [35, 70] }
       },
-      "lod": { "lod0_tri_budget": 40000, "lod1_tri_budget": 4000, "leaf_cards0": 7800, "leaf_cards1": 700 }
+      "lod": { "lod0_tri_budget": 56000, "lod1_tri_budget": 6000, "leaf_cards0": 9750, "leaf_cards1": 980 }
     },
     "5": {
       "name": "oak", "latin": "Quercus robur", "common": "English oak", "seed": "vilnius-oak-5",
@@ -91,12 +91,12 @@
       ],
       "bark": { "pattern": "fissure", "base": "#4a4036", "dark": "#1f1914", "light": "#7d6f5f", "freq": [6, 0.7], "contrast": 1.7, "tile_m": 1.0, "twig_tint": [0.78, 0.68, 0.55] },
       "leaf": {
-        "kind": "leaf", "slot": 52, "length_cm": 11, "width_ratio": 0.5, "card0_m": [0.5, 0.8], "card1_m": 2.4, "min_level": 2, "t_range": [0.2, 1.0], "spread_m": 0.25,
+        "kind": "leaf", "slot": 52, "length_cm": 11, "width_ratio": 0.5, "card0_m": [0.75, 1.2], "card1_m": 2.4, "min_level": 2, "t_range": [0.2, 1.0], "spread_m": 0.25,
         "orient": "random", "palette": { "dark": "#2c521f", "base": "#4d7d32", "light": "#80a850", "vein": "#9bbf68" },
         "shape": { "a": 0.7, "b": 0.55, "lobes": { "n": 4.5, "depth": 0.55 }, "tip": 0.0 },
         "tint": [0.8, 1.0], "cluster": { "leaves": [5, 8], "angle": [35, 70] }
       },
-      "lod": { "lod0_tri_budget": 44000, "lod1_tri_budget": 4400, "leaf_cards0": 8200, "leaf_cards1": 760 }
+      "lod": { "lod0_tri_budget": 62000, "lod1_tri_budget": 6600, "leaf_cards0": 10250, "leaf_cards1": 1064 }
     },
     "6": {
       "name": "maple", "latin": "Acer platanoides", "common": "Norway maple", "seed": "vilnius-maple-6",
@@ -110,12 +110,12 @@
       ],
       "bark": { "pattern": "fissure", "base": "#5a5148", "dark": "#2a241f", "light": "#8a7e70", "freq": [8, 0.9], "contrast": 1.1, "tile_m": 1.0, "twig_tint": [0.78, 0.66, 0.55] },
       "leaf": {
-        "kind": "leaf", "slot": 52, "length_cm": 12, "width_ratio": 1.0, "card0_m": [0.55, 0.85], "card1_m": 2.2, "min_level": 2, "t_range": [0.2, 1.0], "spread_m": 0.2,
+        "kind": "leaf", "slot": 52, "length_cm": 12, "width_ratio": 1.0, "card0_m": [0.83, 1.27], "card1_m": 2.2, "min_level": 2, "t_range": [0.2, 1.0], "spread_m": 0.2,
         "orient": "random", "palette": { "dark": "#2f5c1f", "base": "#4f8a2c", "light": "#86b24a", "vein": "#a4c866" },
         "shape": { "palmate": { "lobes": 5, "depth": 0.4, "serration": 0.04 } },
         "tint": [0.8, 1.0], "cluster": { "leaves": [4, 6], "angle": [35, 75] }
       },
-      "lod": { "lod0_tri_budget": 40000, "lod1_tri_budget": 4000, "leaf_cards0": 7400, "leaf_cards1": 680 }
+      "lod": { "lod0_tri_budget": 56000, "lod1_tri_budget": 6000, "leaf_cards0": 9250, "leaf_cards1": 952 }
     },
     "7": {
       "name": "willow", "latin": "Salix alba", "common": "white willow", "seed": "vilnius-willow-7",
@@ -129,12 +129,12 @@
       ],
       "bark": { "pattern": "fissure", "base": "#51463a", "dark": "#211a15", "light": "#80705c", "freq": [4, 0.8], "contrast": 1.6, "tile_m": 1.0, "twig_tint": [0.85, 0.8, 0.45] },
       "leaf": {
-        "kind": "leaf", "slot": 52, "length_cm": 9, "width_ratio": 0.17, "card0_m": [0.6, 1.0], "card1_m": 2.4, "min_level": 3, "t_range": [0.1, 1.0], "spread_m": 0.12,
+        "kind": "leaf", "slot": 52, "length_cm": 9, "width_ratio": 0.17, "card0_m": [0.9, 1.5], "card1_m": 2.4, "min_level": 3, "t_range": [0.1, 1.0], "spread_m": 0.12,
         "orient": "hang", "palette": { "dark": "#5a7a35", "base": "#86a852", "light": "#b9d07c", "vein": "#d3e19a" },
         "shape": { "a": 0.45, "b": 0.75, "serration": { "amp": 0.03, "freq": 22 }, "tip": 0.0 },
         "tint": [0.85, 1.0], "cluster": { "leaves": [12, 18], "angle": [15, 40] }
       },
-      "lod": { "lod0_tri_budget": 42000, "lod1_tri_budget": 4200, "leaf_cards0": 8400, "leaf_cards1": 700 }
+      "lod": { "lod0_tri_budget": 59000, "lod1_tri_budget": 6300, "leaf_cards0": 10500, "leaf_cards1": 980 }
     },
     "8": {
       "name": "poplar", "latin": "Populus nigra", "common": "black poplar", "seed": "vilnius-poplar-8",
@@ -148,12 +148,12 @@
       ],
       "bark": { "pattern": "fissure", "base": "#5a5046", "dark": "#262019", "light": "#8b7d6b", "freq": [6, 0.8], "contrast": 1.5, "tile_m": 1.0, "twig_tint": [0.8, 0.7, 0.55] },
       "leaf": {
-        "kind": "leaf", "slot": 52, "length_cm": 7, "width_ratio": 0.85, "card0_m": [0.4, 0.62], "card1_m": 1.8, "min_level": 2, "t_range": [0.15, 1.0], "spread_m": 0.15,
+        "kind": "leaf", "slot": 52, "length_cm": 7, "width_ratio": 0.85, "card0_m": [0.6, 0.93], "card1_m": 1.8, "min_level": 2, "t_range": [0.15, 1.0], "spread_m": 0.15,
         "orient": "random", "palette": { "dark": "#35601f", "base": "#5f9132", "light": "#97be52", "vein": "#b2d070" },
         "shape": { "a": 0.45, "b": 0.7, "serration": { "amp": 0.05, "freq": 18 }, "tip": 0.18 },
         "tint": [0.82, 1.0], "cluster": { "leaves": [6, 9], "angle": [30, 65] }
       },
-      "lod": { "lod0_tri_budget": 40000, "lod1_tri_budget": 4000, "leaf_cards0": 7400, "leaf_cards1": 680 }
+      "lod": { "lod0_tri_budget": 56000, "lod1_tri_budget": 6000, "leaf_cards0": 9250, "leaf_cards1": 952 }
     }
   }
 }

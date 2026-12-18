@@ -181,7 +181,7 @@ function leafSampler(leaf, pal, cx, cy, ang, len, rng) {
 
 function drawBroadleafCell(cell, leaf, pal, px, rng, spray) {
   const S = cell.S, twigCol = [96, 80, 52];
-  const twigs = spray ? rng.int(3, 5) : 1;
+  const twigs = spray ? rng.int(5, 7) : rng.int(2, 3);
   for (let k = 0; k < twigs; k++) {
     const baseA = spray ? -Math.PI / 2 + (k - (twigs - 1) / 2) * rng.range(0.28, 0.42) : -Math.PI / 2 + rng.range(-0.12, 0.12);
     const bx = S * (spray ? 0.5 + (k - (twigs - 1) / 2) * 0.03 : 0.5), by = S * 0.97, tl = S * (spray ? rng.range(0.7, 0.9) : 0.84), sway = rng.range(-0.18, 0.18);
@@ -250,7 +250,7 @@ function drawNeedleCell(cell, leaf, pal, rng, spray, cardM) {
     const bx = S * 0.5, by = S * 0.97, tl = S * (spray ? rng.range(0.6, 0.85) : 0.8);
     const tw = (t) => [bx + Math.cos(baseA) * tl * t, by + Math.sin(baseA) * tl * t];
     capsule(cell, tw(0), tw(1), 4, 2, () => twigCol);
-    const nSide = tuft ? (spray ? 8 : rng.int(...leaf.cluster.leaves) / 2) : rng.int(...leaf.cluster.leaves) / (spray ? 1.2 : 1);
+    const nSide = tuft ? (spray ? 16 : rng.int(...leaf.cluster.leaves) / 2) : rng.int(...leaf.cluster.leaves) / (spray ? 1.2 : 1);
     const items = [];
     for (let i = 0; i < nSide; i++) {
       const t = (tuft ? 0.35 : 0.08) + (tuft ? 0.65 : 0.92) * (i + rng()) / nSide, p = tw(t);
