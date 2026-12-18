@@ -9,6 +9,7 @@ import {track, untrack} from './device.js';
 import {createGpuProfiler, installProfiler} from './profiler.js';
 import {createGeometryPool} from './pool.js';
 import {createCamera} from './camera.js';
+import {aaOffFrom} from '../passes/post.js';
 import {createTargets} from './targets.js';
 import {createFrameGraph} from './frame-graph.js';
 import {createShaderLib} from './shader-lib.js';
@@ -115,11 +116,12 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   graph.resize(canvas.width, canvas.height);
   let frameIndex = 0;
   let exposure = 1;
+  const aaOff = aaOffFrom(globalThis.location?.search ?? '');   // ?aa=off: no sub-pixel jitter (post.js drops history)
   let last = null;   // last three camera rendered, for settle frames
 
   function draw(threeCamera) {
     profiler.frame(now());
-    const cam = camera.update(viewFromThree(threeCamera, targets.width, targets.height));
+    const cam = camera.update({...viewFromThree(threeCamera, targets.width, targets.height), jitter: !aaOff});
     const t = now() / 1000;
     packFrame(cam, {sun: scene.sun ?? undefined, time: [t, 0, 0, 0], city: [0, 0, 0, exposure], frameIndex}, frameData);
     device.queue.writeBuffer(uniforms, 0, frameData);

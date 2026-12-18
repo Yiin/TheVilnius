@@ -28,7 +28,7 @@ const readShader = async (name) => {
 
 // --- fake WebGPU ----------------------------------------------------------------------------------------
 
-function fakeDevice({timestamps = false} = {}) {
+function fakeDevice({timestamps = false, compute = false} = {}) {
   const log = [];
   const textures = [];
   const buffer = ({size, label}) => ({
@@ -71,6 +71,13 @@ function fakeDevice({timestamps = false} = {}) {
       onSubmittedWorkDone: () => Promise.resolve(),
     },
   };
+  if (compute) {
+    // Compute-capable: sky, fog and clusters build instead of returning null.
+    device.createComputePipeline = (d) => { log.push({type: 'pipeline', d}); return {d, getBindGroupLayout: (i) => ({i})}; };
+    device.createSampler = (d) => ({d});
+    device.createBindGroupLayout = (d) => ({d});
+    device.createPipelineLayout = (d) => ({d});
+  }
   return device;
 }
 
@@ -505,4 +512,61 @@ test('createEngine drives the frame graph through the facade: uniforms, sky clea
   renderer.dispose();
   assert.equal(context.configured, null);
   assert.ok(device.textures.every((tex) => tex.destroyed), 'every texture freed on dispose');
+});
+
+// --- compute passes, fog hook and ?aa=off (beads yxl.58, .60, .63) ------------------------------------------
+
+test('compute-capable engine registers sky, fog, clusters and post; fog.apply runs between the last scene pass and post', async () => {
+  const device = fakeDevice({compute: true});
+  const canvas = {width: 320, height: 180, style: {}};
+  const engine = await createEngine({adapter: {}, device, canvas, context: fakeContext(), format: 'bgra8unorm',
+    shaderRead: readShader, now: () => 0});
+  const order = engine.graph.order;
+  for (const name of ['sky', 'fog', 'clusters']) assert.ok(order.includes(name), `${name} joins the graph`);
+  assert.ok(order.indexOf('sky') < order.indexOf('fog') && order.indexOf('fog') < order.indexOf('clusters'));
+  assert.equal(typeof engine.pools.fog?.apply, 'function');
+  engine.dispose?.();
+});
+
+test('frame graph calls pools.fog.apply after every pass before post, with its own profiler scope', async () => {
+  const device = fakeDevice({timestamps: true});
+  const profiler = createGpuProfiler({device});
+  const calls = [];
+  const ctx = graphCtx(device, profiler);
+  ctx.pools.fog = {apply(encoder, frame) {
+    calls.push('fog.apply');
+    encoder.beginRenderPass({label: 'fog-apply', colorAttachments: [frame.attach('hdr')]}).end();
+    return true;
+  }};
+  const names = ['opaque', 'transit', 'highlight', 'post'];
+  const passes = names.map((name) => ({name, createPass: () => recordingPass(name, calls, {attach: 'hdr', present: name === 'post'})}));
+  const graph = await createFrameGraph({ctx, passes, format: 'bgra8unorm'});
+  graph.resize(640, 360);
+  calls.length = 0;
+  profiler.frame(0);
+  graph.run(frameOf());
+  const enc = calls.filter((c) => c.endsWith('.encode') || c === 'fog.apply');
+  assert.deepEqual(enc, ['opaque.encode', 'transit.encode', 'highlight.encode', 'fog.apply', 'post.encode']);
+  assert.ok(device.log.some((e) => e.type === 'render' && e.desc.label === 'fog-apply'));
+  assert.ok(device.log.filter((e) => e.type === 'render').every((e) => e.desc.timestampWrites), 'every pass is profiled');
+});
+
+test('?aa=off zeroes the camera jitter for every frame', async () => {
+  const saved = globalThis.location;
+  globalThis.location = {search: '?aa=off'};
+  try {
+    const device = fakeDevice();
+    const engine = await createEngine({adapter: {}, device, canvas: {width: 320, height: 180, style: {}},
+      context: fakeContext(), format: 'bgra8unorm', shaderRead: readShader, now: () => 0});
+    const renderer = createPresenter({canvas: {width: 320, height: 180, style: {}}, engine,
+      helper: () => { throw new Error('no helper'); }, raf: () => 1, caf: () => {}}).facade();
+    const camera = new PerspectiveCamera(60, 16 / 9, 0.5, 1e5);
+    camera.updateMatrixWorld();
+    for (let i = 0; i < 3; i++) {
+      renderer.render(new Scene(), camera);
+      assert.deepEqual(engine.camera.previous.jitter.slice(0, 2), [0, 0]);
+    }
+  } finally {
+    if (saved === undefined) delete globalThis.location; else globalThis.location = saved;
+  }
 });

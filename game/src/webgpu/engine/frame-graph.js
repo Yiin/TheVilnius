@@ -1,6 +1,6 @@
 // Ordered frame graph (ARCH1 3.9, 4). One command encoder per frame:
 //   prepare(frame) for every pass, in order
-//   encode(encoder, frame) for every pass, in order
+//   encode(encoder, frame) for every pass, in order; pools.fog.apply runs right before post
 //   encodeLate(encoder, frame) for every pass that has it (cull rebuilds Hi-Z first: it runs first)
 //   present fallback when no pass wrote frame.output: HDR blit, or sky-blue clear when nothing drew
 //   profiler resolve, submit, profiler readback
@@ -139,7 +139,11 @@ export async function createFrameGraph({ctx, passes = PASSES, format, now = () =
 
       for (const {name, pass} of live) timed(`${name}:prepare`, () => pass.prepare(frame));
       const encoder = device.createCommandEncoder({label: `vt:frame:${frame.index}`});
-      for (const {name, pass} of live) timed(name, () => pass.encode(profiledEncoder(encoder, profiler, name), frame));
+      for (const {name, pass} of live) {
+        // Scene fog composite: after the last HDR + depth writer (highlight), before post's TAA, bloom and AgX.
+        if (name === 'post') timed('fog/apply', () => ctx.pools?.fog?.apply?.(profiledEncoder(encoder, profiler, 'fog/apply'), frame));
+        timed(name, () => pass.encode(profiledEncoder(encoder, profiler, name), frame));
+      }
       for (const {name, pass} of live) {
         if (pass.encodeLate) timed(`${name}:late`, () => pass.encodeLate(profiledEncoder(encoder, profiler, `${name}:late`), frame));
       }
