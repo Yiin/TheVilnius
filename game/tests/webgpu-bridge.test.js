@@ -60,15 +60,17 @@ test('guard: the material-key anchor still matches the linked tile-build.js', ()
   assert.equal(tagMaterialKeys('no anchor here'), null);
 });
 
-test('backend: WebGL stays the default and ?renderer= picks', () => {
-  assert.equal(DEFAULT_BACKEND, 'webgl');
+test('backend: auto is the default (P5-01) and ?renderer= picks', () => {
+  assert.equal(DEFAULT_BACKEND, 'auto');
   const gpu = {};
-  assert.equal(pickBackend('', DEFAULT_BACKEND, gpu), 'webgl');
+  assert.equal(pickBackend('', DEFAULT_BACKEND, gpu), 'webgpu');
+  assert.equal(pickBackend('', DEFAULT_BACKEND, undefined), 'webgl');
   assert.equal(pickBackend('?renderer=webgpu', DEFAULT_BACKEND, undefined), 'webgpu');
-  assert.equal(pickBackend('?renderer=webgl', 'auto', gpu), 'webgl');
-  assert.equal(pickBackend('?renderer=auto', DEFAULT_BACKEND, gpu), 'webgpu');
-  assert.equal(pickBackend('?renderer=auto', DEFAULT_BACKEND, undefined), 'webgl');
-  assert.equal(pickBackend('?renderer=vulkan', DEFAULT_BACKEND, gpu), 'webgl');
+  assert.equal(pickBackend('?renderer=webgl', DEFAULT_BACKEND, gpu), 'webgl');
+  assert.equal(pickBackend('?renderer=auto', 'webgl', gpu), 'webgpu');
+  assert.equal(pickBackend('?renderer=auto', 'webgl', undefined), 'webgl');
+  assert.equal(pickBackend('?renderer=vulkan', DEFAULT_BACKEND, gpu), 'webgpu');
+  assert.equal(pickBackend('?renderer=vulkan', DEFAULT_BACKEND, undefined), 'webgl');
 });
 
 function fakeStorage() {

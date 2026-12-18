@@ -1,19 +1,40 @@
 // Backend choice and the reload to WebGL (ARCH1 2.2, 2.4). No DOM work at import: bootstrap.js passes in
 // location, sessionStorage and the window, so Node tests drive these with plain objects.
 
-// Stays 'webgl' until P5-01 flips it to 'auto' after parity passes.
-export const DEFAULT_BACKEND = 'webgl';
+// P5-01: auto-selects hardware WebGPU when available and falls back cleanly to WebGL otherwise.
+export const DEFAULT_BACKEND = 'auto';
 export const BACKENDS = ['webgl', 'webgpu', 'auto'];
 // Set just before the fallback reload and read once by the next boot, so window.__vtBackend says why the
 // page runs WebGL and a second failure in the same tab never reloads again.
 export const FALLBACK_KEY = 'vt.webgpuFallback';
 
-// 'webgl' or 'webgpu'. ?renderer= wins over the default; 'auto' takes WebGPU only when navigator.gpu exists.
-export function pickBackend(search, defaultBackend = DEFAULT_BACKEND, gpu = undefined) {
+// True when the URL explicitly opted into WebGPU (?renderer=webgpu).
+export function isExplicitWebGPU(search) {
+  return new URLSearchParams(search).get('renderer') === 'webgpu';
+}
+
+// Reject absent or software-fallback adapters so auto/WebGPU only run on hardware GPUs.
+export function isSoftwareAdapter(adapter) {
+  return Boolean(!adapter || adapter.info?.isFallbackAdapter || adapter.isFallbackAdapter);
+}
+
+// 'webgl' or 'webgpu'. ?renderer= wins over the default; 'auto' takes WebGPU only when navigator.gpu exists
+// and no unconsumed one-shot fallback flag is pending in sessionStorage.
+export function pickBackend(search, defaultBackend = DEFAULT_BACKEND, gpu = undefined, storage = undefined) {
   const asked = new URLSearchParams(search).get('renderer');
   const choice = BACKENDS.includes(asked) ? asked : defaultBackend;
-  if (choice === 'auto') return gpu ? 'webgpu' : 'webgl';
+  if (choice === 'auto') return gpu && readFlag(storage) === null ? 'webgpu' : 'webgl';
   return choice;
+}
+
+// Route an unrecovered GPUDevice.lost event to presenter.fail() (or capture early loss before presenter exists).
+// Intentional device destruction (reason === 'destroyed') is ignored so teardown never triggers a fallback reload.
+export function handleDeviceLost(detail, {presenter = null, onEarlyLost = null} = {}) {
+  if (detail?.reason === 'destroyed') return false;
+  const why = `device lost: ${detail?.message || detail?.reason || 'unknown'}`;
+  if (presenter) presenter.fail(why);
+  else onEarlyLost?.(why);
+  return true;
 }
 
 // The current URL with renderer=webgl; cam, time, season and date stay as the game wrote them.
