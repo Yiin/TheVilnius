@@ -560,19 +560,28 @@ async function build(ctx) {
     poleWireKey = null;
   }
 
-  let wireSource = null, wireVersion, wire = {count: 0, chunks: []}, segments = null, chunkBuffer = null, chunkData = null;
+  let wireSource = null, wireVersion, wire = {count: 0, chunks: []}, segments = null, segmentsCap = 0, chunkBuffer = null, chunkCap = 0, chunkData = null;
   function syncWires(wires) {
     if (wires === wireSource && wires?.version === wireVersion) return;
     wireSource = wires; wireVersion = wires?.version;
     wire = packWires(wires);
-    segments?.destroy?.(); chunkBuffer?.destroy?.();
-    segments = chunkBuffer = null;
     if (!wire.count) return;
-    segments = device.createBuffer({label: 'vt:transit:wires', size: wire.data.byteLength, usage: BUFFER.STORAGE | BUFFER.COPY_DST});
+    const segNeed = wire.data.byteLength;
+    if (!segments || segNeed > segmentsCap) {
+      segments?.destroy?.();
+      segmentsCap = Math.max(4096, 2 ** Math.ceil(Math.log2(segNeed)));
+      segments = device.createBuffer({label: 'vt:transit:wires', size: segmentsCap, usage: BUFFER.STORAGE | BUFFER.COPY_DST});
+      wireKey = null;
+    }
     device.queue.writeBuffer(segments, 0, wire.data);
-    chunkData = new Float32Array(wire.chunks.length * 4);
-    chunkBuffer = device.createBuffer({label: 'vt:transit:wire-chunks', size: chunkData.byteLength, usage: BUFFER.STORAGE | BUFFER.COPY_DST});
-    wireKey = null;
+    const chunkNeed = wire.chunks.length * 16;
+    if (!chunkData || chunkData.length < wire.chunks.length * 4) chunkData = new Float32Array(Math.max(16, wire.chunks.length * 4));
+    if (!chunkBuffer || chunkNeed > chunkCap) {
+      chunkBuffer?.destroy?.();
+      chunkCap = Math.max(256, 2 ** Math.ceil(Math.log2(chunkNeed)));
+      chunkBuffer = device.createBuffer({label: 'vt:transit:wire-chunks', size: chunkCap, usage: BUFFER.STORAGE | BUFFER.COPY_DST});
+      wireKey = null;
+    }
   }
 
   // Fallbacks for a frame without the shadows or clusters pass: splits 0 (sunShadow returns 1), no lamps.
@@ -675,7 +684,7 @@ async function build(ctx) {
           chunkData.set([c.origin[0] - p[0], c.origin[1] - p[1], c.origin[2] - p[2], 0], i * 4);
           if (Math.hypot(c.centre[0] - p[0], c.centre[2] - p[2]) - c.radius <= WIRE_DRAW_M) wireDraws.push(c);
         });
-        device.queue.writeBuffer(chunkBuffer, 0, chunkData);
+        device.queue.writeBuffer(chunkBuffer, 0, chunkData, 0, wire.chunks.length * 4);
         device.queue.writeBuffer(lineParams, 0, packLineParams(camera, lineData));
       }
     },

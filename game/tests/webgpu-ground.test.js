@@ -303,6 +303,22 @@ test('streamer: per-frame budget limits near-ground uploads; update is cheap in 
   assert.ok((performance.now() - t0) / 1000 < 0.15, 'steady-state update under 0.15 ms');
 });
 
+test('streamer: large orthophoto sheets slice into <= 1 MiB horizontal strips across frames', async () => {
+  const {device, ground, clock} = setup({options: {orthoSize: 512, orthoSheetLayers: 1, nearRadiusM: 0, fadeMs: 0}});
+  await ground.load(SCENE, '');
+  const beforeWrites = device.writes.length;
+  ground.update({position: [-100, 50, -40]});
+  await tick(); await tick();
+  // First update uploads mip 0 (512x512 = 1 MiB) in 1 step; sheet becomes resident once remaining mips land next frame.
+  clock.t += 16; ground.update({position: [-100, 50, -40]});
+  assert.equal(ground.stats.orthoResident, 0, 'not resident after mip 0 alone');
+  assert.ok(ground.stats.uploadSteps >= 1);
+  clock.t += 16; ground.update({position: [-100, 50, -40]});
+  assert.equal(ground.stats.orthoResident, 1, 'resident once remaining mips finish');
+  assert.ok(device.writes.length > beforeWrites);
+  ground.dispose();
+});
+
 test('streamer: dispose returns every tracked byte and destroys the textures', async () => {
   const {device, vram, ground, clock} = setup();
   await ground.load(SCENE, '');

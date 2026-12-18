@@ -124,7 +124,7 @@ async function startShared() {
   if (o.launch === 'hypruse') {
     profile = mkdtempSync(join(tmpdir(), 'bench-webgpu-prof-'))
     const res = sh('hypruse', ['launch', '--json', '--workspace', o.workspace, '--wait', '15', '--', o.chrome ?? 'google-chrome-stable', `--user-data-dir=${profile}`,
-      `--remote-debugging-port=${o.port}`, '--no-first-run', '--no-default-browser-check', '--enable-unsafe-webgpu', ...(has('vsync') ? [] : ['--disable-gpu-vsync', '--disable-frame-rate-limit']), 'about:blank'])
+      `--remote-debugging-port=${o.port}`, `--window-size=${width},${height}`, '--no-first-run', '--no-default-browser-check', '--enable-unsafe-webgpu', ...(has('vsync') ? [] : ['--disable-gpu-vsync', '--disable-frame-rate-limit']), 'about:blank'])
     winAddr = JSON.parse(res.trim().split('\n').pop()).result?.address ?? null
     url = `http://localhost:${o.port}`
   }
@@ -287,7 +287,7 @@ async function runCell(view, t) {
     for (const s of m.snaps) for (const [k, v] of Object.entries(passTimes(s))) (passes[k] ??= []).push(v)
     cell.pass_p95_ms = Object.fromEntries(Object.entries(passes).map(([k, a]) => [k, r2([...a].sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(.95 * a.length))])]))
     const last = m.snaps.at(-1)
-    if (last) { cell.vtprof_last = last; cell.envelope_p95_ms = r2(last.gpu?.p95 ?? last.gpuEnvelope?.p95 ?? last.envelope?.p95 ?? null) }
+    if (last) { cell.vtprof_last = last; cell.envelope_p95_ms = r2(last.gpu?.p95 ?? last.gpuEnvelope?.p95 ?? last.gpuEnvelopeMs?.p95 ?? last.envelope?.p95 ?? null) }
     const peak = vramPoll.length ? Math.max(...vramPoll) : null
     cell.vram_peak_mb = peak != null && vramBase != null ? peak - vramBase : peak
     cell.vram_total_peak_mb = peak
@@ -323,25 +323,36 @@ function gateCell(c) {
 
 // ---- contact sheet (views x times grid, rendered by the browser itself) ---------------------------------------
 async function contactSheet(cells) {
-  const ids = [...new Set(cells.map(c => c.view))], cols = times.length, th = 270, tw = 480, lab = 54
+  const ids = [...new Set(cells.map(c => c.view))], cols = times.length
+  const compact = ids.length > 12
+  const tw = compact ? 320 : 480, th = compact ? 180 : 270, lab = compact ? 40 : 54
   const by = new Map(cells.map(c => [c.view + '|' + c.time_id, c]))
   const esc = s => String(s ?? '').replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch])
-  const img = c => c?.png ? `data:image/png;base64,${readFileSync(join(o.out, c.png)).toString('base64')}` : null
   const rows = ids.map(id => `<tr><th>${esc(cells.find(c => c.view === id)?.label)}</th>${times.map(t => {
-    const c = by.get(id + '|' + t.id), src = img(c)
+    const c = by.get(id + '|' + t.id), src = c?.png ? `/img/${encodeURIComponent(c.png)}` : null
     const cap = !c ? 'not run' : c.error ? 'ERROR' : `${c.frame.avg_fps} fps · p95 ${c.frame.p95_ms} ms · 1% low ${c.frame.low1_fps}`
     return `<td class="${c?.gate_failures?.length || c?.error ? 'bad' : ''}">${src ? `<img src="${src}">` : '<div class="none"></div>'}<div class="cap">${esc(t.label)} ${esc(t.time)} · ${esc(cap)}</div></td>`
   }).join('')}</tr>`).join('')
   const head = `${o.suite} · ${o.renderer} · ${report.gpu_name ?? ''} · ${o.url} · ${report.date.slice(0, 16)}Z`
-  const html = `<!doctype html><meta charset=utf-8><style>body{margin:0;background:#101214;color:#e8e8e8;font:13px system-ui}h1{font:600 16px system-ui;margin:10px 12px}
+  const html = `<!doctype html><meta charset=utf-8><style>body{margin:0;background:#101214;color:#e8e8e8;font:${compact ? 11 : 13}px system-ui}h1{font:600 16px system-ui;margin:10px 12px}
 table{border-collapse:collapse}th{width:130px;text-align:left;padding:4px 8px;vertical-align:top;font-weight:600}td{padding:3px;vertical-align:top}
-img,.none{width:${tw}px;height:${th}px;display:block;object-fit:cover;background:#222}.cap{height:${lab / 2 | 0}px;padding:3px 2px;font-size:12px;color:#b8c0c8}td.bad .cap{color:#ff8a80}</style>
+img,.none{width:${tw}px;height:${th}px;display:block;object-fit:cover;background:#222}.cap{height:${lab / 2 | 0}px;padding:3px 2px;font-size:${compact ? 10 : 12}px;color:#b8c0c8}td.bad .cap{color:#ff8a80}</style>
 <h1>${esc(head)}</h1><table>${rows}</table>`
   await open()
   const p = page
-  await p.setViewportSize({ width: 140 + cols * (tw + 8), height: 60 + ids.length * (th + 40) })
-  await p.setContent(html, { waitUntil: 'load' })
+  await p.route('http://bench-sheet.local/**', async route => {
+    const u = new URL(route.request().url())
+    if (u.pathname === '/' || u.pathname === '/index.html') return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html })
+    if (u.pathname.startsWith('/img/')) {
+      const name = decodeURIComponent(u.pathname.slice(5))
+      return route.fulfill({ status: 200, contentType: 'image/png', body: readFileSync(join(o.out, name)) })
+    }
+    return route.fulfill({ status: 404, body: 'not found' })
+  })
+  await p.setViewportSize({ width: 140 + cols * (tw + 8), height: Math.min(16000, 60 + ids.length * (th + 40)) })
+  await p.goto('http://bench-sheet.local/index.html', { waitUntil: 'load' })
   await p.screenshot({ path: join(o.out, 'contact-sheet.png'), fullPage: true })
+  await p.unroute('http://bench-sheet.local/**')
 }
 
 // ---- run ------------------------------------------------------------------------------------------------------

@@ -393,6 +393,24 @@ test('LRU: small caps evict the oldest unwanted entries, clear their roof bits a
   assert.equal(vram.status('ground').bytes, 0);
 });
 
+test('large crown and roof uploads slice across frames within uploadBytesPerFrame', async () => {
+  // 64-byte crown chunk + 240-byte roof leaf with a 32-byte per-frame budget must spread writeBuffer calls.
+  const {assets, device, vram} = setup({skyvis: false, trees: false},
+    {create: {stream: {uploadBytesPerFrame: 32}}});
+  await assets.load();
+  await settle(assets, OLD_TOWN);
+  const crownWrites = device.log.filter((e) => e.type === 'writeBuffer' && e.label === 'vt:crowns:2,1');
+  assert.equal(crownWrites.length, 2, '64-byte crown chunk slices into two 32-byte writeBuffer calls');
+  assert.deepEqual(crownWrites.map((w) => [w.offset, w.size]), [[0, 32], [32, 32]]);
+  const roofWrites = device.log.filter((e) => e.type === 'writeBuffer' && e.label.startsWith('vt:roofs:7:'));
+  assert.ok(roofWrites.length >= 8, `roof leaf sliced across frames (${roofWrites.length} writes)`);
+  assert.ok(roofWrites.every((w) => w.size <= 32), 'no single write exceeds uploadBytesPerFrame');
+  assert.equal(assets.crowns.getResidentChunks().length, 1);
+  assert.equal(assets.roofs.getResidentLeaves().length, 2);
+  assets.dispose();
+  assert.equal(vram.status('ground').bytes, 0);
+});
+
 test('loads that leave the wanted set are aborted; dispose aborts the rest', async () => {
   const {assets, fetch} = setup({roofs: false, skyvis: false, trees: false},
     {fetch: {hang: new Set(['crowns/chunks/crowns_2_1.bin', 'crowns/chunks/crowns_9_9.bin'])}});

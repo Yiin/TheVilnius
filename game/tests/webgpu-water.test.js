@@ -128,6 +128,10 @@ test('water.wgsl restricts foam to steep banks/piers via bedSlope and darkens Ba
   assert.match(wgsl, /let bedSlope\b/);
   assert.match(wgsl, /let steepBank\s*=\s*smoothstep\(/);
   assert.match(wgsl, /foamBand\s*=[\s\S]*steepBank/);
+  assert.match(wgsl, /let wetBed\b/);
+  assert.match(wgsl, /let effPath\b/);
+  const mat = await readShader('material');
+  assert.match(mat, /i\.slot == 38u/);
 });
 
 test('WaterParams packs 9 vec4 + 2 mat4 into 256 B in water.wgsl order', async () => {

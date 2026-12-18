@@ -133,23 +133,35 @@ export function collectHighlights(scene, cache = null) {
     return cache.items;
   }
 
-  const found = [];
-  const seen = new Set();
+  let found = null;
+  let seen = null;
   const consider = (obj) => {
-    if (!obj || seen.has(obj)) return;
+    if (!obj || obj.visible === false) return;
+    // Fast O(1) rejection for ordinary opaque scene meshes (99.9% of draws): avoids Set allocation & deep checks.
+    const u = obj.userData;
+    if (!(obj.isLine || obj.isLineSegments)) {
+      if (!obj.isMesh) return;
+      if (!u?.route && !u?.landmarkHighlight && !u?.unhighlightedMaterial && !u?.selectionOutline) {
+        const m = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+        if (m?.toneMapped !== false || m?.transparent !== true) return;
+      }
+    }
+    if (seen?.has(obj)) return;
     const kind = classifyHighlight(obj);
     if (kind && isAncestorVisible(obj)) {
-      seen.add(obj);
-      found.push({object: obj, kind});
+      (seen ??= new Set()).add(obj);
+      (found ??= []).push({object: obj, kind});
     }
   };
 
   // Facade draw list is already flat and frustum-culled; also check top-level scene children for
   // frustumCulled=false overlays (route ribbons, glow, outlines).
   if (Array.isArray(scene.draws) && scene.draws.length > 0) {
-    for (const item of scene.draws) consider(item?.object ?? item);
-    if (scene.three?.children) {
-      for (const child of scene.three.children) consider(child);
+    const draws = scene.draws;
+    for (let i = 0; i < draws.length; i++) consider(draws[i]?.object ?? draws[i]);
+    const top = scene.three?.children;
+    if (top) {
+      for (let i = 0; i < top.length; i++) consider(top[i]);
     }
   } else if (scene.three) {
     const walk = (node) => {
@@ -163,12 +175,13 @@ export function collectHighlights(scene, cache = null) {
     walk(scene.three);
   }
 
+  const out = found ?? [];
   if (cache && hasVersion) {
     cache.three = scene.three;
     cache.version = scene.version;
-    cache.items = found;
+    cache.items = out;
   }
-  return found;
+  return out;
 }
 
 // Convert a hex integer or CSS #rrggbb string to linear RGB.

@@ -109,6 +109,7 @@ export default defineConfig(({command}) => {
   return {
     // Resolve shared files against the host so workers, local catalogues and Three.js use this app.
     resolve: {preserveSymlinks:true},
+    worker: {plugins: () => [webgpuVite()]},
     optimizeDeps: {exclude:['three-mesh-bvh'],esbuildOptions:{preserveSymlinks:true}},
     define: build ? {__TILE_GENERATOR__: JSON.stringify(generatorHash()), __BUILD__: JSON.stringify(build)} : {},
     plugins: [webgpuVite(), socialPages(), startPageScript(build && postcardSettings(process.env.OPENING_BOARD, process.env.VITE_DEFAULT_SCENE)), ...(build ? [{

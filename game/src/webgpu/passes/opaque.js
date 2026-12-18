@@ -384,13 +384,16 @@ async function build(ctx) {
   let directPairs = new Uint32Array(0), directOffsets = new Uint32Array(0), directGen = -1;
   function ensureDirectVisible(pairCount) {
     const needWords = Math.max(2, pairCount * 2);
-    if (needWords <= directCap) return;
+    if (needWords <= directCap) return false;
     if (directBuf) { directBuf.destroy?.(); untrack('drawlists/opaque-visible', directBytes); }
     directCap = Math.max(256, 2 ** Math.ceil(Math.log2(needWords)));
     directBytes = directCap * 4;
     directBuf = device.createBuffer({label: 'vt:opaque:direct-visible', size: directBytes, usage: BUF.STORAGE | BUF.COPY_DST});
     track('drawlists/opaque-visible', directBytes);
     directPairs = new Uint32Array(directCap);
+    g1Direct = null;
+    g1DirectKey = null;
+    return true;
   }
 
   // Per-leaf origins buffer and active-building elevation-guard table for resident Pastatai_3D roofs.
@@ -599,8 +602,6 @@ async function build(ctx) {
     directOffsets = res.offsets;
     if (res.pairCount > 0) device.queue.writeBuffer(directBuf, 0, directPairs, 0, res.pairCount * 2);
     directGen = db.generation;
-    g1Direct = null;
-    g1DirectKey = null;
   }
 
   function drawIndirectBin(rp, region, bin, vis, db, grp0, grp1, grp2, keyTag) {

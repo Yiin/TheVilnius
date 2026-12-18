@@ -35,7 +35,7 @@ const MiB = 1024 * 1024;
 export const STREAM = Object.freeze({
   concurrency: 4,             // fetches in flight, all kinds together (header probes included)
   probeConcurrency: 2,        // of those, roof header probes
-  uploadBytesPerFrame: 4 * MiB,
+  uploadBytesPerFrame: 512 * 1024,
   moveStepM: 32,              // the wanted sets are recomputed when the camera crosses a step, or a load finishes
   skyvisLayers: 96,           // 2d-array layers: 96 x 264,196 B = 24.2 MiB
   skyvisRadiusM: 2500,
@@ -402,19 +402,49 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
     return !needRoom();
   }
 
+  function cancelUploadJob(job) {
+    if (job.cancel) job.cancel();
+    job.layer.loading.delete(job.key);
+  }
+
   function drainUploads() {
     const t0 = now();
     let budget = opts.uploadBytesPerFrame, first = true;
-    while (uploads.length && (first || uploads[0].bytes <= budget)) {
-      const job = uploads.shift();
+    while (uploads.length && budget > 0 && (first || (uploads[0].remaining ?? uploads[0].bytes) <= budget || uploads[0].step)) {
+      const job = uploads[0];
       const {layer, key} = job;
-      if (layer.loading.get(key) === undefined || !layer.wantedSet.has(key)) { layer.loading.delete(key); continue; }
-      layer.loading.delete(key);
-      if (!job.apply()) { dirty.add(layer); continue; }   // no room even after evicting unwanted residents: retry later
-      budget -= job.bytes;
-      stats.uploadedBytes += job.bytes;
-      first = false;
-      layer.version++;
+      if (layer.loading.get(key) === undefined || !layer.wantedSet.has(key)) {
+        uploads.shift();
+        cancelUploadJob(job);
+        continue;
+      }
+      if (job.step) {
+        const res = job.step(Math.max(4, budget));
+        if (res.status === 'retry') {
+          uploads.shift();
+          cancelUploadJob(job);
+          dirty.add(layer);
+          continue;
+        }
+        budget -= res.bytes;
+        stats.uploadedBytes += res.bytes;
+        first = false;
+        if (res.status === 'done') {
+          uploads.shift();
+          layer.loading.delete(key);
+          layer.version++;
+        } else {
+          break;
+        }
+      } else {
+        uploads.shift();
+        layer.loading.delete(key);
+        if (!job.apply()) { dirty.add(layer); continue; }   // no room even after evicting unwanted residents: retry later
+        budget -= job.bytes;
+        stats.uploadedBytes += job.bytes;
+        first = false;
+        layer.version++;
+      }
     }
     for (const [first, end] of hidden.takeDirty() ?? []) {
       device.queue.writeBuffer(hiddenBuffer, first * 4, hidden.bits, first, end - first);
@@ -513,7 +543,7 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
       const leaf = parseRoofLeaf(bin);
       const meta = metaBuf ? JSON.parse(new TextDecoder().decode(metaBuf)) : null;
       const vBytes = leaf.vertices.byteLength, iBytes = leaf.indices.byteLength;   // 36 B and 4 B units: 4-aligned
-      return {bytes: vBytes + iBytes, apply: () => placeRoof(c, leaf, meta, vBytes, iBytes)};
+      return createRoofUploadJob(c, leaf, meta, vBytes, iBytes);
     },
     evict(entry) {
       for (const b of entry.buildings) hidden.remove(b.featureKey);
@@ -525,27 +555,60 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
     },
   });
 
-  function placeRoof(c, leaf, meta, vBytes, iBytes) {
+  function createRoofUploadJob(c, leaf, meta, vBytes, iBytes) {
     const need = vBytes + iBytes;
-    if (roofBytes + need > opts.roofBytes && !evictUnwanted(roofLayer, () => roofBytes + need > opts.roofBytes)) return false;
-    const vertexBuffer = device.createBuffer({label: `vt:roofs:${c.leaf}:v`, size: Math.max(4, vBytes), usage: BUFFER.VERTEX | BUFFER.COPY_DST});
-    const indexBuffer = device.createBuffer({label: `vt:roofs:${c.leaf}:i`, size: Math.max(4, iBytes), usage: BUFFER.INDEX | BUFFER.COPY_DST});
-    if (vBytes) device.queue.writeBuffer(vertexBuffer, 0, leaf.vertices.buffer, leaf.vertices.byteOffset, vBytes);
-    if (iBytes) device.queue.writeBuffer(indexBuffer, 0, leaf.indices.buffer, leaf.indices.byteOffset, iBytes);
-    trackBytes('ground/roofs', need);
-    roofBytes += need;
-    const byKey = new Map((meta?.buildings ?? []).map((b) => [b.featureKey >>> 0, b]));
-    const buildings = leaf.buildings.map((b) => {
-      const m = byKey.get(b.featureKey);
-      return {...b, id: m?.id ?? null, massing: m?.massing ?? null, wall: m?.wall ?? null, roofCover: m?.roofCover ?? null};
-    });
-    for (const b of buildings) hidden.add(b.featureKey);
-    roofLayer.resident.set(c.key, {leaf: c.leaf, key: c.file, origin: leaf.header.origin, radius: leaf.radius,
-      vertexBuffer, indexBuffer, vertexCount: leaf.header.vertexCount, indexCount: leaf.header.indexCount,
-      byteLength: need, buildings, yMode: meta?.yMode ?? roofsApi?.manifest?.y_mode ?? 'absolute',
-      datumM: meta?.datumM ?? roofsApi?.manifest?.datum_m ?? null});
-    roofsApi.version++;
-    return true;
+    let vertexBuffer = null, indexBuffer = null, vOff = 0, iOff = 0, reserved = false;
+    const cancel = () => {
+      if (!reserved) return;
+      vertexBuffer?.destroy?.();
+      indexBuffer?.destroy?.();
+      untrackBytes('ground/roofs', need);
+      roofBytes -= need;
+      vertexBuffer = indexBuffer = null;
+      reserved = false;
+    };
+    return {
+      bytes: need,
+      get remaining() { return (vBytes - vOff) + (iBytes - iOff); },
+      cancel,
+      step(maxBytes) {
+        if (!reserved) {
+          if (roofBytes + need > opts.roofBytes && !evictUnwanted(roofLayer, () => roofBytes + need > opts.roofBytes)) {
+            return {status: 'retry', bytes: 0};
+          }
+          vertexBuffer = device.createBuffer({label: `vt:roofs:${c.leaf}:v`, size: Math.max(4, vBytes), usage: BUFFER.VERTEX | BUFFER.COPY_DST});
+          indexBuffer = device.createBuffer({label: `vt:roofs:${c.leaf}:i`, size: Math.max(4, iBytes), usage: BUFFER.INDEX | BUFFER.COPY_DST});
+          trackBytes('ground/roofs', need);
+          roofBytes += need;
+          reserved = true;
+        }
+        let rem = Math.max(4, maxBytes & ~3), written = 0;
+        if (vOff < vBytes && rem > 0) {
+          const n = Math.min(vBytes - vOff, rem);
+          device.queue.writeBuffer(vertexBuffer, vOff, leaf.vertices.buffer, leaf.vertices.byteOffset + vOff, n);
+          vOff += n; rem -= n; written += n;
+        }
+        if (vOff >= vBytes && iOff < iBytes && rem > 0) {
+          const n = Math.min(iBytes - iOff, rem);
+          device.queue.writeBuffer(indexBuffer, iOff, leaf.indices.buffer, leaf.indices.byteOffset + iOff, n);
+          iOff += n; rem -= n; written += n;
+        }
+        if (vOff < vBytes || iOff < iBytes) return {status: 'more', bytes: written};
+        const byKey = new Map((meta?.buildings ?? []).map((b) => [b.featureKey >>> 0, b]));
+        const buildings = leaf.buildings.map((b) => {
+          const m = byKey.get(b.featureKey);
+          return {...b, id: m?.id ?? null, massing: m?.massing ?? null, wall: m?.wall ?? null, roofCover: m?.roofCover ?? null};
+        });
+        for (const b of buildings) hidden.add(b.featureKey);
+        roofLayer.resident.set(c.key, {leaf: c.leaf, key: c.file, origin: leaf.header.origin, radius: leaf.radius,
+          vertexBuffer, indexBuffer, vertexCount: leaf.header.vertexCount, indexCount: leaf.header.indexCount,
+          byteLength: need, buildings, yMode: meta?.yMode ?? roofsApi?.manifest?.y_mode ?? 'absolute',
+          datumM: meta?.datumM ?? roofsApi?.manifest?.datum_m ?? null});
+        roofsApi.version++;
+        reserved = false;
+        return {status: 'done', bytes: written};
+      },
+    };
   }
 
   const placeRoofCandidate = (c, origin) => {
@@ -630,7 +693,7 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
       const chunk = parseCrownChunk(await fetchVerified(c.file, {signal, sha256: c.sha256, bytes: c.bytes}),
         {chunkSizeM: crownsApi.chunkSizeM, cullCellM: crownsApi.cullCellM});
       if (chunk.header.column !== c.column || chunk.header.row !== c.row) throw new Error('chunk header names another chunk');
-      return {bytes: chunk.records.byteLength, apply: () => placeCrowns(c, chunk)};
+      return createCrownUploadJob(c, chunk);
     },
     evict(entry) {
       entry.buffer.destroy?.();
@@ -640,18 +703,48 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
     },
   });
 
-  function placeCrowns(c, chunk) {
-    const need = Math.max(16, chunk.records.byteLength);
-    if (crownBytes + need > opts.crownBytes && !evictUnwanted(crownLayer, () => crownBytes + need > opts.crownBytes)) return false;
-    const buffer = device.createBuffer({label: `vt:crowns:${c.key}`, size: need, usage: BUFFER.STORAGE | BUFFER.COPY_DST});
-    if (chunk.records.byteLength) device.queue.writeBuffer(buffer, 0, chunk.records.buffer, chunk.records.byteOffset, chunk.records.byteLength);
-    trackBytes('ground/crowns', need);
-    crownBytes += need;
-    const size = crownsApi.chunkSizeM;
-    crownLayer.resident.set(c.key, {column: c.column, row: c.row, count: chunk.header.count, buffer, byteLength: need,
-      header: chunk.header, cells: chunk.cells, cellsPerSide: chunk.cellsPerSide,
-      bounds: [c.column * size, c.row * size, (c.column + 1) * size, (c.row + 1) * size], version: ++crownsApi.version});
-    return true;
+  function createCrownUploadJob(c, chunk) {
+    const recBytes = chunk.records.byteLength;
+    const need = Math.max(16, recBytes);
+    let buffer = null, offset = 0, reserved = false;
+    const cancel = () => {
+      if (!reserved) return;
+      buffer?.destroy?.();
+      untrackBytes('ground/crowns', need);
+      crownBytes -= need;
+      buffer = null;
+      reserved = false;
+    };
+    return {
+      bytes: recBytes,
+      get remaining() { return recBytes - offset; },
+      cancel,
+      step(maxBytes) {
+        if (!reserved) {
+          if (crownBytes + need > opts.crownBytes && !evictUnwanted(crownLayer, () => crownBytes + need > opts.crownBytes)) {
+            return {status: 'retry', bytes: 0};
+          }
+          buffer = device.createBuffer({label: `vt:crowns:${c.key}`, size: need, usage: BUFFER.STORAGE | BUFFER.COPY_DST});
+          trackBytes('ground/crowns', need);
+          crownBytes += need;
+          reserved = true;
+        }
+        let written = 0;
+        if (offset < recBytes) {
+          const n = Math.min(recBytes - offset, Math.max(4, maxBytes & ~3));
+          device.queue.writeBuffer(buffer, offset, chunk.records.buffer, chunk.records.byteOffset + offset, n);
+          offset += n;
+          written = n;
+        }
+        if (offset < recBytes) return {status: 'more', bytes: written};
+        const size = crownsApi.chunkSizeM;
+        crownLayer.resident.set(c.key, {column: c.column, row: c.row, count: chunk.header.count, buffer, byteLength: need,
+          header: chunk.header, cells: chunk.cells, cellsPerSide: chunk.cellsPerSide,
+          bounds: [c.column * size, c.row * size, (c.column + 1) * size, (c.row + 1) * size], version: ++crownsApi.version});
+        reserved = false;
+        return {status: 'done', bytes: written};
+      },
+    };
   }
 
   function setupCrowns(manifest) {
@@ -737,7 +830,7 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
      * or {x, z}. Recomputes the wanted sets only after the camera moves a step or a load finishes; uploads finished
      * loads within uploadBytesPerFrame. Fetching and hashing run off this call.
      */
-    update(cameraOrPos) {
+    update(cameraOrPos, {skipUploads = false} = {}) {
       if (disposed) return;
       const t0 = now();
       const p = cameraOrPos?.position ?? cameraOrPos;
@@ -754,7 +847,7 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
           probeLayer.pump();
         }
       }
-      if (uploads.length) drainUploads();
+      if (!skipUploads && uploads.length) drainUploads();
       stats.lastUpdateMs = now() - t0;
     },
 
@@ -772,6 +865,7 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
       disposed = true;
       for (const controller of inflight.values()) controller.abort();
       inflight.clear();
+      for (const job of uploads) job.cancel?.();
       uploads.length = 0;
       for (const layer of layers) {
         layer.loading.clear();

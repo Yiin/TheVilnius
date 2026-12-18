@@ -618,25 +618,56 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
     return true;
   }
 
-  function updateWires() {
-    let changed = wireSeen.length !== lastWireObjects.length;
-    if (!changed) {
-      for (let i = 0; i < wireSeen.length; i++) {
-        const obj = wireSeen[i];
-        if (obj !== lastWireObjects[i]) { changed = true; break; }
+  // Retain discovered wire meshes across frustum rotations until they detach or dispose: transit.js already
+  // frustum-culls wire chunks per frame, so dropping wires on camera pan/orbit would needlessly rebuild GPU buffers.
+  const residentWires = new Set();
+  const wireDisposed = new WeakSet();
+  const wireDisposeAttached = new WeakSet();
+
+  function trackWireDispose(obj) {
+    const g = obj.geometry;
+    if (!g || wireDisposeAttached.has(g)) return;
+    wireDisposeAttached.add(g);
+    g.addEventListener?.('dispose', () => wireDisposed.add(g));
+  }
+
+  function isAttachedToScene(obj, scene) {
+    if (scene?.isScene) {
+      for (let cur = obj; cur; cur = cur.parent) if (cur === scene) return true;
+      return false;
+    }
+    let cur = obj;
+    while (cur.parent) cur = cur.parent;
+    return cur !== obj && Boolean(cur.isScene || cur.children?.length);
+  }
+
+  function updateWires(scene) {
+    let changed = false;
+    for (let i = 0; i < wireSeen.length; i++) {
+      const obj = wireSeen[i];
+      if (!residentWires.has(obj)) {
+        residentWires.add(obj);
+        trackWireDispose(obj);
+        changed = true;
+      }
+    }
+    for (const obj of residentWires) {
+      if (!obj.geometry || wireDisposed.has(obj.geometry) || (!isAttachedToScene(obj, scene) && !wireSeen.includes(obj))) {
+        residentWires.delete(obj);
+        changed = true;
+        continue;
+      }
+      if (!changed) {
         const entry = wireObjectCache.get(obj);
         if (!entry || entry.geometry !== obj.geometry || !matrixMatches(entry.matrix, obj.matrixWorld.elements)) {
           changed = true;
-          break;
         }
       }
     }
     if (!changed) return wireCache;
 
     const lines = [];
-    lastWireObjects = wireSeen.slice();
-    for (let i = 0; i < wireSeen.length; i++) {
-      const obj = wireSeen[i];
+    for (const obj of residentWires) {
       let entry = wireObjectCache.get(obj);
       const elems = obj.matrixWorld.elements;
       if (!entry || entry.geometry !== obj.geometry || !matrixMatches(entry.matrix, elems)) {
@@ -652,7 +683,7 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
     return wireCache;
   }
 
-  function updateTransit() {
+  function updateTransit(scene) {
     const bank = vehiclePool.begin();
 
     // 1. Scheduled buses and trolleybuses (near detailed models: 'Scheduled <id>' groups).
@@ -741,7 +772,7 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
     }
 
     transitOut.vehicles = bank.list;
-    transitOut.wires = updateWires();
+    transitOut.wires = updateWires(scene);
     return transitOut;
   }
 
@@ -903,7 +934,7 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
     }
     binStart[BIN.COUNT] = recordCount;
 
-    const transit = updateTransit();
+    const transit = updateTransit(scene);
     const result = {
       records: records.buffer, recordCount, instances: instances.buffer, instanceCount,
       origins: origins.subarray(0, recordCount * 3), binStart, draws: out, skipped, transit,

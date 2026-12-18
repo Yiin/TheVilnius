@@ -10,6 +10,11 @@ import {TextureToken} from '../src/webgpu/bridge/gl-wrapper.js';
 import {DEFAULT_BACKEND, FALLBACK_KEY, fallBack, fallbackUrl, pickBackend, recordBackend} from '../src/webgpu/bridge/fallback.js';
 import {rendererClass} from '../src/webgpu/bridge/renderer-factory.js';
 import {MATERIAL_KEY_ANCHOR, tagMaterialKeys} from '../src/webgpu/bridge/material-keys.js';
+import {
+  BASE_DETAIL_ANCHOR, COMPASS_TURN_ANCHOR, FABRIC_PIXELS_ANCHOR, IMPOSTOR_ENABLE_ANCHOR, LANDCOVER_MAT_ANCHOR,
+  LEAF_INFO_ANCHOR, PARENT_INFO_ANCHOR, TILE_SLICE_ANCHOR, VEG_BUILD_ANCHOR, WORKER_RASTER_FN_ANCHOR,
+  WORKER_RASTER_LEAF_ANCHOR, WORKER_RASTER_PARENT_ANCHOR, patchWebgpuPerf,
+} from '../src/webgpu/bridge/webgpu-perf.js';
 
 const SRC = new URL('../src/', import.meta.url).pathname;
 
@@ -315,4 +320,63 @@ test('facade: texture writes through getContext reach the engine texture bound b
   // tree-impostors.js / shader-compile.js set properties on the context.
   gl.completionStalled = true;
   assert.equal(gl.completionStalled, true);
+});
+
+test('guard: webgpu-perf anchors match linked Tyaicoon sources', () => {
+  const tileBuild = readFileSync(join(SRC, 'tile-build.js'), 'utf8');
+  for (const anchor of [VEG_BUILD_ANCHOR, TILE_SLICE_ANCHOR, LANDCOVER_MAT_ANCHOR, LEAF_INFO_ANCHOR, PARENT_INFO_ANCHOR]) {
+    assert.equal(tileBuild.split(anchor).length - 1, 1, `tile-build.js anchor changed: ${anchor.slice(0, 40)}`);
+  }
+  const patchedTile = patchWebgpuPerf(tileBuild);
+  assert.ok(patchedTile?.includes('globalThis.__vtCrownsSkipVeg'));
+  assert.ok(patchedTile?.includes('globalThis.__vtPresenter ? 1.2 : 8'));
+  assert.ok(patchedTile?.includes('skipRaster: true'));
+
+  const worker = readFileSync(join(SRC, 'tile-worker.js'), 'utf8');
+  for (const anchor of [WORKER_RASTER_FN_ANCHOR, WORKER_RASTER_PARENT_ANCHOR, WORKER_RASTER_LEAF_ANCHOR]) {
+    assert.equal(worker.split(anchor).length - 1, 1, `tile-worker.js anchor changed: ${anchor.slice(0, 40)}`);
+  }
+  const patchedWorker = patchWebgpuPerf(worker);
+  assert.ok(patchedWorker?.includes('if (info?.skipRaster) return;'));
+
+  const baseLayer = readFileSync(join(SRC, 'base-layer.js'), 'utf8');
+  assert.equal(baseLayer.split(BASE_DETAIL_ANCHOR).length - 1, 1, 'base-layer.js detail anchor changed');
+  const patchedBase = patchWebgpuPerf(baseLayer);
+  assert.ok(patchedBase?.includes('!globalThis.__vtPresenter'));
+
+  const main = readFileSync(join(SRC, 'main.js'), 'utf8');
+  assert.equal(main.split(IMPOSTOR_ENABLE_ANCHOR).length - 1, 1, 'main.js impostor anchor changed');
+  assert.equal(main.split(COMPASS_TURN_ANCHOR).length - 1, 1, 'main.js compass anchor changed');
+  const patchedMain = patchWebgpuPerf(main);
+  assert.ok(patchedMain?.includes("!globalThis.__vtCrownsSkipVeg"));
+  assert.ok(patchedMain?.includes('compassTurn.__vtDeg'));
+
+  const fabric = readFileSync(join(SRC, 'fabric-materials.js'), 'utf8');
+  assert.equal(fabric.split(FABRIC_PIXELS_ANCHOR).length - 1, 1, 'fabric-materials.js layerPixels anchor changed');
+  const patchedFabric = patchWebgpuPerf(fabric);
+  assert.ok(patchedFabric?.includes('if (globalThis.__vtPresenter) return new Uint8Array(width * height * 4);'));
+  assert.equal(patchWebgpuPerf('no matching anchor'), null);
+});
+
+test('facade: initTexture records __version, fires onUpdate when dataReady, and gl constants avoid helper', () => {
+  const {facade, helpers} = rig();
+  const tex = new THREE.DataTexture(new Uint8Array(16), 2, 2);
+  tex.version = 3;
+  let updated = 0;
+  tex.onUpdate = () => { updated++; };
+  // Storage-only pass (source.dataReady = false) must not release data early.
+  tex.source.dataReady = false;
+  facade.initTexture(tex);
+  assert.equal(facade.properties.get(tex).__version, 3);
+  assert.equal(updated, 0);
+  // Full upload triggers onUpdate (releaseAfterUpload frees CPU buffer).
+  tex.source.dataReady = true;
+  facade.initTexture(tex);
+  assert.equal(updated, 1);
+  // Standard WebGL2 enum constants on getContext() must not instantiate the helper WebGLRenderer.
+  const gl = facade.getContext();
+  assert.equal(gl.TEXTURE_2D, 0x0de1);
+  assert.equal(gl.RGBA, 0x1908);
+  assert.equal(gl.UNSIGNED_BYTE, 0x1401);
+  assert.equal(helpers(), 0);
 });

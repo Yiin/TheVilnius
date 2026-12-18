@@ -43,9 +43,9 @@ export const GROUND_DEFAULTS = Object.freeze({
   nearRadiusM: 1400,                        // near-ground fades out at 1,250 m; keep a 150 m lead
   replanM: 25,                              // re-rank wanted pages after the camera moves this far
   fadeMs: 350,
-  maxOrthoInflight: 2,
+  maxOrthoInflight: 1,
   maxNearInflight: 6,
-  uploadBytesPerFrame: 2 << 20,             // near-ground bytes per frame; at most one ortho sheet per frame
+  uploadBytesPerFrame: 512 << 10,           // near-ground bytes per frame; at most one ortho sheet per frame
   tileMetres: 500,
 });
 
@@ -235,16 +235,23 @@ export function layerBytes(size, levels = mipLevels(size), texelBytes = 4) {
 async function decodeSheetImage(buffer, size, levels) {
   const base = await createImageBitmap(new Blob([buffer], {type: 'image/webp'}), {colorSpaceConversion: 'none', premultiplyAlpha: 'none'});
   const out = [];
+  let reusedBase = false;
   try {
     for (let l = 0; l < levels; l++) {
       const s = Math.max(1, size >> l);
-      out.push(await createImageBitmap(base, {resizeWidth: s, resizeHeight: s, resizeQuality: 'high'}));
+      if (l === 0 && base.width === s && base.height === s) {
+        out.push(base);
+        reusedBase = true;
+      } else {
+        out.push(await createImageBitmap(base, {resizeWidth: s, resizeHeight: s, resizeQuality: 'medium'}));
+      }
     }
   } catch (error) {
-    for (const b of out) b.close?.();
+    for (const b of out) if (b !== base) b?.close?.();
+    base.close?.();
     throw error;
   } finally {
-    base.close?.();
+    if (!reusedBase) base.close?.();
   }
   return out;
 }
@@ -271,7 +278,7 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
   }
 
   const state = {available: false, version: 0, disposed: false, flags: 0};
-  const stats = {orthoResident: 0, nearResident: 0, fetched: 0, fetchedBytes: 0, failed: 0, uploads: 0, evictions: 0,
+  const stats = {orthoResident: 0, nearResident: 0, fetched: 0, fetchedBytes: 0, failed: 0, uploads: 0, uploadSteps: 0, evictions: 0,
     lastUpdateMs: 0, bytes: 0};
   let loading = null;
   let ortho = null, near = null, side = 0, dir = null;
@@ -308,23 +315,30 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
     return buffer;
   }
 
+  function uploadLevelStrip(texture, layer, level, mip, row, rows) {
+    const s = Math.max(1, opts.orthoSize >> mip);
+    if (level?.data) {
+      const byteOff = row * s * 4;
+      const view = level.data.subarray(byteOff, byteOff + rows * s * 4);
+      device.queue.writeTexture({texture, mipLevel: mip, origin: [0, row, layer]}, view, {bytesPerRow: s * 4, rowsPerImage: rows}, [s, rows, 1]);
+    } else {
+      device.queue.copyExternalImageToTexture({source: level, origin: [0, row]}, {texture, mipLevel: mip, origin: [0, row, layer]}, [s, rows]);
+    }
+  }
+
   function uploadLevels(texture, layer, levels) {
     levels.forEach((level, mip) => {
       const s = Math.max(1, opts.orthoSize >> mip);
-      if (level?.data) {
-        device.queue.writeTexture({texture, mipLevel: mip, origin: [0, 0, layer]}, level.data, {bytesPerRow: s * 4, rowsPerImage: s}, [s, s, 1]);
-      } else {
-        device.queue.copyExternalImageToTexture({source: level}, {texture, mipLevel: mip, origin: [0, 0, layer]}, [s, s]);
-      }
+      uploadLevelStrip(texture, layer, level, mip, 0, s);
     });
     closeLevels(levels);
   }
 
   // One LRU page streamer. A page is wanted (ranked nearest first), loading, ready (payload decoded, waiting for an
   // upload slot) or resident in a layer. Layers of pages no longer wanted are reused least-recently-wanted first.
-  function createStream({name, firstLayer, capacity, maxInflight, entryTexel, load, upload, release, bytesOf, perFrame}) {
+  function createStream({name, firstLayer, capacity, maxInflight, entryTexel, load, upload, uploadStep = null, release, bytesOf, perFrame}) {
     const s = {name, wanted: [], wantedSet: new Set(), resident: new Map(), loading: new Set(), ready: [], failed: new Set(),
-      free: Array.from({length: capacity}, (_, i) => firstLayer + capacity - 1 - i), lastWanted: new Map(), fading: new Set()};
+      free: Array.from({length: capacity}, (_, i) => firstLayer + capacity - 1 - i), lastWanted: new Map(), fading: new Set(), active: null};
     s.plan = (ranked) => {
       s.wanted = ranked.slice(0, capacity);
       s.wantedSet = new Set(s.wanted.map((p) => p.key));
@@ -333,7 +347,7 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
     s.pump = () => {
       for (const p of s.wanted) {
         if (s.loading.size >= maxInflight) break;
-        if (s.resident.has(p.key) || s.loading.has(p.key) || s.failed.has(p.key) || s.ready.some((r) => r.page.key === p.key)) continue;
+        if (s.resident.has(p.key) || s.loading.has(p.key) || s.failed.has(p.key) || s.active?.page.key === p.key || s.ready.some((r) => r.page.key === p.key)) continue;
         s.loading.add(p.key);
         load(p).then((payload) => {
           s.loading.delete(p.key);
@@ -364,6 +378,27 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
       return layer;
     };
     s.upload = (t, budget) => {
+      if (uploadStep) {
+        if (!s.active && s.ready.length) {
+          const {page, payload} = s.ready.shift();
+          const layer = s.free.pop() ?? (s.wantedSet.has(page.key) ? evictOne() : null);
+          if (layer == null) { release(payload); return 0; }
+          s.active = {page, payload, layer, mip: 0, row: 0};
+        }
+        if (!s.active) return 0;
+        const {bytes, done} = uploadStep(s.active);
+        stats.uploadSteps++;
+        if (done) {
+          const {page, payload, layer} = s.active;
+          release(payload);
+          s.active = null;
+          stats.uploads++;
+          s.resident.set(page.key, {layer, page, start: t});
+          s.fading.add(page.key);
+          setEntry(entryTexel(page), layer, 0);
+        }
+        return bytes;
+      }
       let used = 0, count = 0;
       while (s.ready.length && count < perFrame && (count === 0 || used + bytesOf(s.ready[0].payload) <= budget)) {
         const {page, payload} = s.ready.shift();
@@ -372,6 +407,7 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
         upload(layer, payload);
         used += bytesOf(payload); count++;
         stats.uploads++;
+        stats.uploadSteps++;
         s.resident.set(page.key, {layer, page, start: t});
         s.fading.add(page.key);
         setEntry(entryTexel(page), layer, 0);
@@ -386,7 +422,10 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
         if (f >= 255) s.fading.delete(key);
       }
     };
-    s.dispose = () => { for (const r of s.ready) release(r.payload); s.ready.length = 0; };
+    s.dispose = () => {
+      if (s.active) { release(s.active.payload); s.free.push(s.active.layer); s.active = null; }
+      for (const r of s.ready) release(r.payload); s.ready.length = 0;
+    };
     return s;
   }
 
@@ -437,10 +476,33 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
 
     if (ortho?.sheets.length) {
       const sheetBytes = layerBytes(opts.orthoSize, orthoLevels);
+      // Slice large (2048px) ortho sheets into <= 1 MiB horizontal strips per frame so copyExternalImageToTexture never stalls frames.
+      const orthoStep = opts.orthoSize >= 512 ? (job) => {
+        const levels = job.payload;
+        let bytes = 0;
+        while (job.mip < levels.length) {
+          const s = Math.max(1, opts.orthoSize >> job.mip);
+          if (s >= 512) {
+            const maxRows = Math.max(64, Math.floor((1 << 20) / (s * 4)));
+            const rows = Math.min(s - job.row, maxRows);
+            uploadLevelStrip(pages.orthoPages.texture, job.layer, levels[job.mip], job.mip, job.row, rows);
+            bytes += rows * s * 4;
+            job.row += rows;
+            if (job.row >= s) { job.mip++; job.row = 0; }
+            break;
+          }
+          uploadLevelStrip(pages.orthoPages.texture, job.layer, levels[job.mip], job.mip, 0, s);
+          bytes += s * s * 4;
+          job.mip++;
+          job.row = 0;
+        }
+        return {bytes, done: job.mip >= levels.length};
+      } : null;
       streams.push(Object.assign(createStream({name: 'orthophoto', firstLayer: 1, capacity: opts.orthoSheetLayers,
         maxInflight: opts.maxOrthoInflight, perFrame: 1, entryTexel: (p) => orthoEntryTexel(ortho, p.col, p.row),
         load: async (p) => decodeImage(await fetchBytes(`${base}${p.file}`), opts.orthoSize, orthoLevels),
         upload: (layer, levels) => uploadLevels(pages.orthoPages.texture, layer, levels),
+        uploadStep: orthoStep,
         release: closeLevels, bytesOf: () => sheetBytes}), {kind: 'ortho'}));
     }
     if (near) {
@@ -517,7 +579,7 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
       return loading;
     },
     /** Rank, fetch, upload and fade pages toward the camera within the per-frame budget. Never blocks. */
-    update(frame) {
+    update(frame, {skipUploads = false} = {}) {
       if (!state.available || state.disposed) return;
       const t0 = now();
       const pos = frame?.position ?? frame?.camera?.position;
@@ -528,11 +590,13 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
         plan(x, z);
         lastPlan = [x, z];
       }
-      let budget = opts.uploadBytesPerFrame;
+      let budget = skipUploads ? 0 : opts.uploadBytesPerFrame;
       for (const s of streams) {
         s.pump();
-        if (s.kind === 'ortho') s.upload(t0, Infinity);   // one sheet per frame: GPU-side bitmap copies
-        else budget -= s.upload(t0, budget);
+        if (!skipUploads) {
+          if (s.kind === 'ortho') s.upload(t0, Infinity);   // one sheet per frame: GPU-side bitmap copies
+          else budget -= s.upload(t0, budget);
+        }
         s.fade(t0);
       }
       for (const s of streams) stats[s.kind === 'ortho' ? 'orthoResident' : 'nearResident'] = s.resident.size;

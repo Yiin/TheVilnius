@@ -25,8 +25,8 @@ const WATER_R_GROUND = 6360.0;
 const WATER_R_TOP = 6460.0;
 const WATER_IOR = 1.3333;
 const WATER_LATTICE = 512.0;                                  // metres: every wave repeats exactly on it
-const WATER_SIGMA = vec3f(2.40, 1.65, 1.45);                  // deep Baltic river attenuation (1/m)
-const WATER_SCATTER = vec3f(0.011, 0.028, 0.036);             // deep Baltic dark slate-blue-teal column
+const WATER_SIGMA = vec3f(4.60, 3.25, 2.80);                  // deep turbid Baltic river attenuation (1/m)
+const WATER_SCATTER = vec3f(0.008, 0.022, 0.030);             // deep Baltic dark slate-blue-teal column
 const WATER_BASE_ALPHA = 0.012;                               // calm river mirror roughness
 const WATER_SECONDARY_M = 0.75;                               // reaches further than this from the plane skip the mirror
 const WATER_FOAM_M = 0.22;
@@ -311,12 +311,15 @@ fn waterFs(v: WaterOut) -> WaterFrag {
   let thickView = select(1e3, max(near / max(bottomDepth, 1e-9) - viewDepth, 0.0), depthValid && bottomDepth > 0.0);
   let path = thickView * dist / viewDepth;          // along the view ray
   let vertical = path * abs(eye.y);
-  let transmit = exp(-WATER_SIGMA * path);
+  // Turbid Baltic river absorption + wet submerged riverbed darkening: prevents pale sandy DEM margins near banks.
+  let effPath = path + select(0.0, 0.24, depthValid);
+  let transmit = exp(-WATER_SIGMA * effPath);
   let skyScale = max(frame.sunColor.w, 0.0) * mix(1.0, 0.16, night);
   let ambient = skyAmbient(up) * skyScale;
   let lightIn = (ambient + sunE * max(water.sun.y, 0.0) + moonE * max(water.moon.y, 0.0)) / WATER_PI;
   let column = WATER_SCATTER / WATER_SIGMA * lightIn;
-  let refracted = behind * transmit + column * (1.0 - transmit);
+  let wetBed = behind * vec3f(0.36, 0.40, 0.38);
+  let refracted = wetBed * transmit + column * (1.0 - transmit);
 
   var color = reflected * fresnel + refracted * (1.0 - fresnel) + glint + lamps;
 
@@ -326,9 +329,9 @@ fn waterFs(v: WaterOut) -> WaterFrag {
   let foam = foamBand * smoothstep(0.50, 0.80, foamNoise + 0.25 * foamBand);
   let foamColor = (0.55 * lightIn * WATER_PI) * mix(1.0, 0.28, night);
   color = mix(color, foamColor, foam * 0.45);
-  // Soft damp bank edge: smoothly feather shallow margins into deep Baltic water without harsh zig-zag seams.
-  let bankWet = behind * mix(vec3f(0.72, 0.75, 0.74), vec3f(1.0), smoothstep(0.0, 0.06, vertical));
-  color = mix(bankWet, color, smoothstep(0.0, 0.12, vertical));
+  // Soft damp bank edge: keep dark wet river silt and sky Fresnel reflection right up to the stone embankment walls.
+  let bankWet = behind * vec3f(0.34, 0.37, 0.35) + reflected * fresnel * 0.55;
+  color = mix(bankWet, color, smoothstep(0.0, 0.045, vertical));
 
   var out : WaterFrag;
   out.color = vec4f(min(aerial(pos, color), vec3f(3e4)), 1.0);

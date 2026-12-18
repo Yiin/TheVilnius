@@ -3,13 +3,14 @@
 // facade. Source transforms in TRANSFORMS patch Tyaicoon modules at build time without editing them.
 import {fileURLToPath} from 'node:url';
 import {materialKeys} from './material-keys.js';
+import {webgpuPerf} from './webgpu-perf.js';
 
 const game = new URL('../../../', import.meta.url);
 export const THREE_SHIM = fileURLToPath(new URL('src/webgpu/bridge/three-shim.js', game));
 export const THREE_REAL = fileURLToPath(new URL('node_modules/three/build/three.module.js', game));
 
 // {name, test: RegExp on the module id, transform(code) -> code | null (anchor missing)}
-export const TRANSFORMS = [materialKeys];
+export const TRANSFORMS = [materialKeys, webgpuPerf];
 
 export function webgpuVite() {
   return {

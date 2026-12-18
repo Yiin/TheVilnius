@@ -648,6 +648,12 @@ fn surfaceAt(i: SurfaceInput) -> Surface {
     albedo *= mix(vec3f(1.0), vec3f(0.42, 0.45, 0.36), wet);
     rough = mix(rough, 0.3, wet * 0.8);
   }
+  if (i.slot == 38u) {
+    // Wet river banks & mud skirts (hydrography water bank / Tile bank): dark damp Baltic river silt.
+    let siltNoise = 0.88 + 0.24 * matNoise(q * 0.6 + seed * 5.0);
+    albedo *= vec3f(0.42, 0.44, 0.40) * siltNoise;
+    rough = mix(rough, 0.48, 0.45);
+  }
   if ((w8 & WEATHER_EDGE_WEAR) != 0u) {
     // Grime settles in cavities, raised surfaces wear lighter.
     albedo *= mix(0.82, 1.06, cavity) * (1.0 + 0.04 * weather);

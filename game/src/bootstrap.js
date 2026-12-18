@@ -35,6 +35,17 @@ async function startWebGPU() {
   const engine = load ? await (await load()).createEngine({adapter, device, canvas, context, format})
     : createClearEngine({device, context, format});
   if (lostReason) throw new Error(lostReason);
+  // If this city ships the 6.5M Medziu_lajos crowns pack (and ?crowns=0 is not set), skip Tyaicoon's
+  // redundant CPU vegetation & WebGL impostor atlas bake before main.js builds any tiles.
+  const crownsDisabled = new URLSearchParams(window.location.search).get('crowns') === '0';
+  if (!crownsDisabled && engine?.renderAssetsReady) {
+    try {
+      await Promise.race([engine.renderAssetsReady, new Promise(r => setTimeout(r, 800))]);
+    } catch {}
+    globalThis.__vtCrownsSkipVeg = Boolean(engine.pools?.renderAssets?.crowns);
+  } else {
+    globalThis.__vtCrownsSkipVeg = false;
+  }
   presenter = createPresenter({
     canvas, engine, limits: device.limits,
     // 1x1 WebGL renderer for impostor bakes, read-backs and any member the facade does not handle.
@@ -71,6 +82,7 @@ async function boot() {
       if (!ok) return;
     } catch (error) {
       delete globalThis.__vtPresenter;
+      delete globalThis.__vtCrownsSkipVeg;
       reason = String(error?.message ?? error);
       // Explicit ?renderer=webgpu reloads once with renderer=webgl; auto-detection falls back in-process
       // before main.js starts, avoiding reload flicker and console errors on software-only browsers.

@@ -104,13 +104,40 @@ export function createFacade({canvas, engine = null, helper, presenter, limits, 
   const frustum = new Frustum(), projScreen = new Matrix4();
   let loop = null, rafId = null, rendered = false, settle = 0;
 
+  // Zero-allocation fast path: only collect stale attributes when a version actually changed.
+  function staleAttributesOf(object) {
+    const geometry = object.geometry;
+    let stale = null;
+    const check = attr => {
+      if (!attr) return;
+      const src = sourceOf(attr);
+      if (uploaded.get(src) !== src.version) (stale ??= []).push(src);
+    };
+    check(geometry.index);
+    const attrs = geometry.attributes;
+    for (const k in attrs) check(attrs[k]);
+    const morphs = geometry.morphAttributes;
+    if (morphs) {
+      for (const k in morphs) {
+        const list = morphs[k];
+        if (list) for (let i = 0; i < list.length; i++) check(list[i]);
+      }
+    }
+    if (object.isInstancedMesh) {
+      check(object.instanceMatrix);
+      check(object.instanceColor);
+    }
+    return stale;
+  }
+
   // Engine conversion first, then three's onUploadCallback (Tyaicoon frees arrays there, ARCH1 2.5).
   function upload(object) {
     if (!object.geometry?.attributes) return;
-    const stale = attributesOf(object).filter(source => uploaded.get(source) !== source.version);
-    if (!stale.length) return;
+    const stale = staleAttributesOf(object);
+    if (!stale) return;
     engine?.upload?.(object.geometry, object);
-    for (const source of stale) {
+    for (let i = 0; i < stale.length; i++) {
+      const source = stale[i];
       uploaded.set(source, source.version);
       source.onUploadCallback?.();
     }
@@ -272,7 +299,14 @@ export function createFacade({canvas, engine = null, helper, presenter, limits, 
       helperRenderer?.dispose();
     },
 
-    initTexture(texture) { engine?.initTexture?.(texture); },
+    initTexture(texture) {
+      engine?.initTexture?.(texture);
+      if (texture) {
+        const rec = facade.properties.get(texture);
+        rec.__version = texture.version;
+        if (texture.source?.dataReady !== false) texture.onUpdate?.(texture);
+      }
+    },
     state: {bindTexture: (glTarget, handle) => glw.bind(glTarget, handle)},
     // shader-compile.js iterates the result; the engine builds its pipelines itself.
     compile: () => new Set(),

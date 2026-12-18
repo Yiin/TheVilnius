@@ -1526,9 +1526,10 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   crownsPassRef = graph.passes.find((p) => p.name === 'crowns') ?? null;
 
   // Non-blocking startup fetches of optional material/render-asset/ground packs + base terrain heightfield.
+  let renderAssetsReady = Promise.resolve(false);
   if (win?.location?.protocol?.startsWith?.('http')) {
     pools.textures.load?.().catch?.(() => {});
-    pools.renderAssets.load?.().catch?.(() => {});
+    renderAssetsReady = Promise.resolve(pools.renderAssets.load?.()).catch(() => false);
     if (typeof globalThis.fetch === 'function') {
       const sceneParam = new URLSearchParams(win.location.search ?? '').get('scene') || '/generated/vilnius-tiles/scene.json';
       const sceneUrl = new URL(sceneParam, win.location.href);
@@ -1607,7 +1608,10 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     device.queue.writeBuffer(uniforms, 0, frameData);
 
     const tPools0 = now();
-    const firstUp = pools.geometry.update({camera: cam.position});
+    // Cap live-frame geometry writeBuffer volume to 512 KiB / 0.35 ms so streaming stays smooth under 5090/laptop budgets.
+    const firstUp = frameIndex > 0
+      ? pools.geometry.update({camera: cam.position, uploadBytes: 524288, uploadMs: 0.35})
+      : pools.geometry.update({camera: cam.position});
     if (synced) {
       // Cold-start frame only: if zero records were resident yet and uploads just finished, sync once to pick them up.
       if (synced.recordCount === 0 && synced.skipped?.pending > 0 && (firstUp.completed > 0 || pools.geometry.stats().queued > 0)) {
@@ -1633,8 +1637,13 @@ export async function createEngine({adapter, device, canvas, context, format, pa
 
     const tP2 = now();
     pools.lights.update(cam);
-    pools.ground.update(cam);
-    pools.renderAssets.update?.(cam);
+    // Pace GPU streaming pools across frames on live frames so ortho/near-ground/crowns/roofs never stack
+    // onto the same frame's WebGPU IPC ring as geometry uploads.
+    const skipAuxUploads = frameIndex > 0 && firstUp.bytes > 0;
+    const prevGroundUp = pools.ground.stats?.uploadSteps ?? pools.ground.stats?.uploads ?? 0;
+    pools.ground.update(cam, skipAuxUploads ? {skipUploads: true} : undefined);
+    const groundUploaded = (pools.ground.stats?.uploadSteps ?? pools.ground.stats?.uploads ?? 0) !== prevGroundUp;
+    pools.renderAssets.update?.(cam, (skipAuxUploads || (frameIndex > 0 && groundUploaded)) ? {skipUploads: true} : undefined);
     profiler.recordCpu('engine:pools', (now() - tP2) + firstUp.ms);
 
     const frame = {
@@ -1652,7 +1661,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   }
 
   return {
-    graph, camera, targets, pools, profiler, shaders, scene,
+    graph, camera, targets, pools, profiler, shaders, scene, renderAssetsReady,
 
     frame(threeScene, threeCamera, {draws = [], lights = [], facade} = {}) {
       Object.assign(scene, {three: threeScene, camera: threeCamera, draws, lights, sun: sunFrom(lights), facade: facade ?? null});

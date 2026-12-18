@@ -349,16 +349,18 @@ async function build(ctx) {
       const pairCap = count + (input.instanceCount >>> 0);
       const grown = ensureBuffers(count, pairCap);
       const instBuf = input.instances ?? dummyInstances;
-      if (grown || input.generation !== inputGeneration || input.records !== inputRecords || instBuf !== inputInstances || input.origins !== inputOrigins
-          || scene.visibility?.recordCount !== count) {
-        inputGeneration = input.generation;
+      const buffersChanged = input.records !== inputRecords || instBuf !== inputInstances || input.origins !== inputOrigins;
+      if (buffersChanged || !sceneGroup) {
         inputRecords = input.records;
         inputInstances = instBuf;
         inputOrigins = input.origins;
         sceneGroup = device.createBindGroup({label: 'vt:cull:g1', layout: sceneLayout, entries: [
           {binding: 0, resource: {buffer: input.records}}, {binding: 1, resource: {buffer: instBuf}},
           {binding: 3, resource: {buffer: input.origins}}]});
-        passGroup = null;
+      }
+      if (grown) passGroup = null;
+      if (grown || buffersChanged || input.generation !== inputGeneration || scene.visibility?.recordCount !== count) {
+        inputGeneration = input.generation;
         publish();
       }
       if (!passGroup) {

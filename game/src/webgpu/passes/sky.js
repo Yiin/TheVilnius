@@ -52,18 +52,52 @@ export function aerialReference(frameSunDir) {
   return len2 > 1e-8 ? [x / Math.sqrt(len2), z / Math.sqrt(len2)] : [1, 0];
 }
 
+const skySceneCache = new WeakMap();
+
+function findChildOrScene(three, name) {
+  const ch = three.children;
+  if (ch) {
+    for (let i = 0; i < ch.length; i++) if (ch[i]?.name === name) return ch[i];
+  }
+  return three.getObjectByName?.(name) ?? null;
+}
+
+function cachedSkyObjects(three) {
+  if (!three) return {dome: null, moon: null};
+  const childCount = three.children?.length ?? -1;
+  let entry = skySceneCache.get(three);
+  const domeDetached = entry?.dome && entry.dome.parent === null;
+  const moonDetached = entry?.moon && entry.moon.parent === null;
+  if (!entry || entry.childCount !== childCount || domeDetached || moonDetached) {
+    // When three has no children array (synthetic test stub with custom getObjectByName), skip caching so stub changes show up.
+    if (childCount < 0) {
+      return {
+        dome: three.getObjectByName?.('Sky dome') ?? null,
+        moon: three.getObjectByName?.('Moon') ?? null,
+      };
+    }
+    entry = {
+      childCount,
+      dome: findChildOrScene(three, 'Sky dome'),
+      moon: findChildOrScene(three, 'Moon'),
+    };
+    skySceneCache.set(three, entry);
+  }
+  return entry;
+}
+
 /**
  * The sun, moon and frame-sun directions of the scene. The DirectionalLight goes off below the horizon, so the
  * true sun comes from the Tyaicoon sky dome's sunDirection uniform first.
  */
 export function skySources(scene = {}, last = null) {
   const three = scene.three;
-  const dome = three?.getObjectByName?.('Sky dome')?.material?.uniforms?.sunDirection?.value;
+  const {dome: domeObj, moon: moonLight} = cachedSkyObjects(three);
+  const dome = domeObj?.material?.uniforms?.sunDirection?.value;
   let sun = null;
   if (dome && Math.hypot(dome.x, dome.y, dome.z) > 1e-6) sun = normalize([dome.x, dome.y, dome.z]);
   else if (scene.sun?.dir) sun = normalize(scene.sun.dir);
   else sun = last?.sun ?? directionFrom(180, 30);
-  const moonLight = three?.getObjectByName?.('Moon');
   let moon = null;
   if (moonLight?.isDirectionalLight) {
     const p = moonLight.position, t = moonLight.target?.position ?? {x: 0, y: 0, z: 0};
