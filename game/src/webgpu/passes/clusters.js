@@ -22,7 +22,7 @@ export const PARAMS_BYTES = 96;
 export const COUNTER_WORDS = 8 + 256;      // clusters.wgsl CNT_* slots, then the importance histogram
 export const READBACK_BYTES = 32;          // the eight CNT_* slots
 export const READBACK_RING = 3;
-export const MIN_RADIUS_PX = 0.75;         // pools smaller than this on screen are culled
+export const MIN_RADIUS_PX = 1.25;         // pools smaller than this on screen are culled
 const VRAM_LABEL = 'drawlists/clusters';
 
 /** Cluster grid for a render size (matches engine.js packFrame). */
@@ -215,7 +215,7 @@ async function build(ctx, lights) {
       if (active) device.queue.writeBuffer(params, 0, packParams(cam, lights.origin, power, count, paramsData));
     },
 
-    encode(encoder) {
+    encode(encoder, frame) {
       if (!active) {
         if (!cleared) { encoder.clearBuffer(cells); cleared = true; }
         return;
@@ -233,10 +233,12 @@ async function build(ctx, lights) {
       pass.dispatchWorkgroups(grid.tilesX, grid.tilesY);
       pass.end();
       cleared = false;
-      const slot = ring.find((s) => s.state === 'free');
-      if (slot) {
-        encoder.copyBufferToBuffer(counters, 0, slot.buffer, 0, READBACK_BYTES);
-        slot.state = 'pending';
+      if (((frame?.index ?? 0) & 15) === 0) {
+        const slot = ring.find((s) => s.state === 'free');
+        if (slot) {
+          encoder.copyBufferToBuffer(counters, 0, slot.buffer, 0, READBACK_BYTES);
+          slot.state = 'pending';
+        }
       }
     },
 

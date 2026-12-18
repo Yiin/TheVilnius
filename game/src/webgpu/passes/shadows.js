@@ -50,7 +50,7 @@ export const SHADOW = Object.freeze({
   altitudeStep: 350,        // camera height (m) per doubling of the range, up to maxRangeScale
   maxRangeScale: 4,
   sunStepDeg: 0.25,         // sun movement that re-renders a cascade
-  casterReach: 650,         // metres towards the sun that casters are kept from (covers Vilnius hills/towers at low sun)
+  casterReach: 450,         // metres towards the sun that casters are kept from (covers Vilnius hills/towers at low sun)
   maxLagFrames: 2,
   dynamicCascades: 2,       // cascades that dynamic casters draw into
   sunIlluminanceMin: 0.005, // skip all shadow work at night (0.000 ms)
@@ -365,6 +365,10 @@ async function build(ctx) {
     }
   }
 
+  let lastResidencySeen = undefined;
+  let lastResidencyFwd = undefined;
+  let lastResidencyFrame = -100;
+
   return {
     name: 'shadows',
     budgetMs: {laptop: 2.20, rtx5090: 0.85},
@@ -379,7 +383,19 @@ async function build(ctx) {
       const casters = frame.casters ?? [];
       staticCasters = casters.filter((c) => !c.shadowDynamic);
       dynamicCasters = casters.filter((c) => c.shadowDynamic);
-      const residency = pools?.geometry?.stats?.().resident;
+      const rawResidency = pools?.geometry?.stats?.().resident;
+      const fi = frame.index ?? 0;
+      if (rawResidency !== lastResidencySeen) {
+        lastResidencySeen = rawResidency;
+        if (lastResidencyFwd === undefined || frame.warmup || fi <= 3 || (fi - lastResidencyFrame) >= 12) {
+          lastResidencyFwd = rawResidency;
+          lastResidencyFrame = fi;
+        }
+      } else if (lastResidencyFwd !== lastResidencySeen && (fi - lastResidencyFrame) >= 12) {
+        lastResidencyFwd = lastResidencySeen;
+        lastResidencyFrame = fi;
+      }
+      const residency = lastResidencyFwd;
       lastCameraPosition = frame.camera.position;
       plan = schedule.update({camera: frame.camera, sun: resolveSun(frame.scene), residency, frameIndex: frame.index});
       published.active = plan.active;

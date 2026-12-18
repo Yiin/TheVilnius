@@ -11,7 +11,7 @@
 //   texWrite(texture, write), generateMipmap(texture), initTexture(texture)   writes through getContext()
 //   resize(width, height, pixelRatio), clear(color, depth, stencil), dispose()
 //   memory -> {geometries, textures}  counters for info.memory
-import {Color, Frustum, Matrix4} from 'three';
+import {Color, Frustum, Matrix4, Object3D, Sphere} from 'three';
 import {TextureToken, createGlWrapper} from './gl-wrapper.js';
 
 // The explicit member table. webgpu-bridge.test.js fails when Tyaicoon uses a renderer member not listed here.
@@ -101,7 +101,8 @@ export function createFacade({canvas, engine = null, helper, presenter, limits, 
   const records = new WeakMap();
   const uploaded = new WeakMap();  // attribute or interleaved buffer -> version the engine has
   const glw = createGlWrapper({helperGl: () => getHelper().getContext(), engine, isLost: () => Boolean(presenter.failed)});
-  const frustum = new Frustum(), projScreen = new Matrix4();
+  const frustum = new Frustum(), projScreen = new Matrix4(), tmpSphere = new Sphere();
+  const outBuf = {draws: [], lights: [], shadows: []};
   let loop = null, rafId = null, rendered = false, settle = 0;
 
   // Zero-allocation fast path: only collect stale attributes when a version actually changed.
@@ -156,6 +157,88 @@ export function createFacade({canvas, engine = null, helper, presenter, limits, 
     return h;
   }
 
+  // Fast frustum test: never trigger a 20-65 ms synchronous computeBoundingSphere() on newly arriving
+  // large tile meshes or InstancedMeshes (GPU cull.js frustum-culls every draw using pool.js entry.sphere).
+  // Unit-scale axis-aligned matrices skip Sphere.applyMatrix4()'s 3x Math.sqrt(getMaxScaleOnAxis).
+  function sphereInFrustumFast(bs, matrixWorld) {
+    const e = matrixWorld.elements;
+    const c = bs.center;
+    if (e[0] === 1 && e[5] === 1 && e[10] === 1 && e[1] === 0 && e[2] === 0 && e[4] === 0 && e[6] === 0 && e[8] === 0 && e[9] === 0) {
+      tmpSphere.center.set(c.x + e[12], c.y + e[13], c.z + e[14]);
+      tmpSphere.radius = bs.radius;
+    } else {
+      tmpSphere.copy(bs).applyMatrix4(matrixWorld);
+    }
+    return frustum.intersectsSphere(tmpSphere);
+  }
+
+  function fastIntersectsObject(object) {
+    if (object.isInstancedMesh) {
+      if (object.boundingSphere === null) {
+        if (object.count > 64) return true;
+        object.computeBoundingSphere();
+      }
+      if (!object.boundingSphere) return true;
+      return sphereInFrustumFast(object.boundingSphere, object.matrixWorld);
+    }
+    const geo = object.geometry;
+    if (!geo) return true;
+    if (geo.boundingSphere === null) {
+      const pos = geo.attributes?.position;
+      if (pos && pos.count > 2048) return true;
+      geo.computeBoundingSphere();
+    }
+    if (!geo.boundingSphere) return true;
+    return sphereInFrustumFast(geo.boundingSphere, object.matrixWorld);
+  }
+
+  // Fast matrixWorld update: skips hidden subtrees and already-synced static tile/massing groups.
+  function allChildrenStatic(children) {
+    for (let i = 0, len = children.length; i < len; i++) {
+      const c = children[i];
+      if (c.matrixAutoUpdate !== false || c.children.length > 0) return false;
+    }
+    return true;
+  }
+
+  const DEFAULT_UPDATE_MATRIX = Object3D.prototype.updateMatrix;
+  function updateVisibleMatrices(object, force) {
+    if (object.visible === false) return;
+    if (object.matrixAutoUpdate) {
+      const p = object.position, q = object.quaternion, s = object.scale;
+      if (p && q && s && object.updateMatrix === DEFAULT_UPDATE_MATRIX) {
+        let m = object.__vtM;
+        const px = p.x, py = p.y, pz = p.z;
+        const qx = q._x ?? q.x, qy = q._y ?? q.y, qz = q._z ?? q.z, qw = q._w ?? q.w;
+        const sx = s.x, sy = s.y, sz = s.z;
+        if (!m || m[0] !== px || m[1] !== py || m[2] !== pz || m[3] !== qx || m[4] !== qy || m[5] !== qz || m[6] !== qw
+            || m[7] !== sx || m[8] !== sy || m[9] !== sz) {
+          if (!m) m = object.__vtM = new Float64Array(10);
+          m[0] = px; m[1] = py; m[2] = pz;
+          m[3] = qx; m[4] = qy; m[5] = qz; m[6] = qw;
+          m[7] = sx; m[8] = sy; m[9] = sz;
+          object.updateMatrix();
+        }
+      } else {
+        object.updateMatrix();
+      }
+    }
+    if (object.matrixWorldNeedsUpdate || force) {
+      if (object.parent === null) object.matrixWorld.copy(object.matrix);
+      else object.matrixWorld.multiplyMatrices(object.parent.matrixWorld, object.matrix);
+      object.matrixWorldNeedsUpdate = false;
+      force = true;
+    }
+    const children = object.children;
+    const len = children.length;
+    if (len === 0) return;
+    if (!force && object.matrixAutoUpdate === false && object.__vtStaticLen === len) return;
+    for (let i = 0; i < len; i++) updateVisibleMatrices(children[i], force);
+    if (object.matrixAutoUpdate === false && object.name && (object.name.startsWith('tile ') || object.name === 'City massing (M)' || object.name === 'Base layer (L0)')) {
+      if (allChildrenStatic(children)) object.__vtStaticLen = len;
+    }
+  }
+
   // Three's projectObject: visibility, layers, LOD, frustum, lights.
   function project(object, camera, out) {
     if (object.visible === false) return;
@@ -167,19 +250,24 @@ export function createFacade({canvas, engine = null, helper, presenter, limits, 
       } else if (object.isSprite) {
         if (!object.frustumCulled || frustum.intersectsSprite(object)) out.draws.push(object);
       } else if (object.isMesh || object.isLine || object.isPoints) {
-        if (!object.frustumCulled || frustum.intersectsObject(object)) out.draws.push(object);
+        if (!object.frustumCulled || fastIntersectsObject(object)) out.draws.push(object);
       }
     }
-    for (const child of object.children) project(child, camera, out);
+    const children = object.children;
+    for (let i = 0, len = children.length; i < len; i++) project(children[i], camera, out);
   }
 
   // Each material three would draw for this object, with its group.
   function eachMaterial(object, fn) {
     const material = object.material;
     if (Array.isArray(material)) {
-      for (const group of object.geometry?.groups ?? []) {
-        const m = material[group.materialIndex];
-        if (m?.visible) fn(m, group);
+      const groups = object.geometry?.groups;
+      if (groups) {
+        for (let i = 0, len = groups.length; i < len; i++) {
+          const group = groups[i];
+          const m = material[group.materialIndex];
+          if (m?.visible) fn(m, group);
+        }
       }
     } else if (material?.visible) fn(material, null);
   }
@@ -187,25 +275,33 @@ export function createFacade({canvas, engine = null, helper, presenter, limits, 
   function frame(scene, camera) {
     if (facade.info.autoReset) facade.info.reset();
     facade.info.render.frame++;
-    if (scene.matrixWorldAutoUpdate === true) scene.updateMatrixWorld();
+    if (scene.matrixWorldAutoUpdate === true) updateVisibleMatrices(scene, false);
     if (camera.parent === null && camera.matrixWorldAutoUpdate === true) camera.updateMatrixWorld();
     scene.onBeforeRender(facade, scene, camera, target);
     projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     frustum.setFromProjectionMatrix(projScreen);
-    const out = {draws: [], lights: [], shadows: []};
+    const out = outBuf;
+    out.draws.length = 0;
+    out.lights.length = 0;
+    out.shadows.length = 0;
     project(scene, camera, out);
     facade.shadowMap.render(out.shadows, scene, camera);
-    for (const object of out.draws) {
+    for (let i = 0, len = out.draws.length; i < len; i++) {
+      const object = out.draws[i];
       eachMaterial(object, (material, group) => object.onBeforeRender(facade, scene, camera, object.geometry, material, group));
       upload(object);
     }
     const stats = engine?.frame?.(scene, camera, {draws: out.draws, lights: out.lights, facade});
-    for (const object of out.draws) {
+    for (let i = 0, len = out.draws.length; i < len; i++) {
+      const object = out.draws[i];
       eachMaterial(object, (material, group) => object.onAfterRender(facade, scene, camera, object.geometry, material, group));
     }
     scene.onAfterRender(facade, scene, camera, target);
     // Only three's shadow render clears these; without it cascades.pending() never drains (ARCH1 9).
-    for (const light of out.shadows) if (light.shadow) light.shadow.needsUpdate = false;
+    for (let i = 0, len = out.shadows.length; i < len; i++) {
+      const light = out.shadows[i];
+      if (light.shadow) light.shadow.needsUpdate = false;
+    }
     facade.shadowMap.needsUpdate = false;
     if (stats) {
       facade.info.render.calls += stats.calls ?? 0;
@@ -222,8 +318,8 @@ export function createFacade({canvas, engine = null, helper, presenter, limits, 
     rafId = raf(tick);
     rendered = false;
     loop?.(time);
-    if (!rendered && settle > 0) {
-      settle--;
+    if (!rendered && (settle > 0 || engine?.hasPendingWork?.())) {
+      if (settle > 0) settle--;
       engine?.present?.();
     }
   }

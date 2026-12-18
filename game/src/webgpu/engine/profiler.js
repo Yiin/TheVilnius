@@ -13,17 +13,30 @@ export function percentile(values, p) {
   return s[Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))];
 }
 
-/** Rolling window of samples with avg/p95/p99/max. */
+/** Rolling window of samples with avg/p95/p99/max (O(1) zero-GC ring buffer). */
 export function createRolling(size = WINDOW) {
-  const buf = [];
+  const buf = new Float64Array(size);
+  let head = 0, len = 0;
+  function values() {
+    const out = new Array(len);
+    const start = len < size ? 0 : head;
+    for (let i = 0; i < len; i++) out[i] = buf[(start + i) % size];
+    return out;
+  }
   return {
-    push(v) { buf.push(v); if (buf.length > size) buf.shift(); },
-    stats() {
-      const n = buf.length;
-      if (!n) return {n: 0, avg: 0, p95: 0, p99: 0, max: 0};
-      return {n, avg: buf.reduce((a, b) => a + b, 0) / n, p95: percentile(buf, 95), p99: percentile(buf, 99), max: Math.max(...buf)};
+    push(v) {
+      buf[head] = v;
+      head = (head + 1) % size;
+      if (len < size) len++;
     },
-    values: () => buf.slice(),
+    stats() {
+      if (!len) return {n: 0, avg: 0, p95: 0, p99: 0, max: 0};
+      const vals = values();
+      let sum = 0, mx = -Infinity;
+      for (let i = 0; i < len; i++) { const x = vals[i]; sum += x; if (x > mx) mx = x; }
+      return {n: len, avg: sum / len, p95: percentile(vals, 95), p99: percentile(vals, 99), max: mx};
+    },
+    values,
   };
 }
 
@@ -125,6 +138,7 @@ export function createGpuProfiler({device, maxPasses = 32, window: win = WINDOW}
         cpu,
         frame: frameIntervalStats(intervals.values()),
         counters: {...counters},
+        uploadBacklog: counters.uploadBacklog ?? 0,
         ring: {size: RING, resolved, dropped},
         vram: vram.snapshot(),
       };

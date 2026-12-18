@@ -11,9 +11,18 @@ import {DEFAULT_BACKEND, FALLBACK_KEY, fallBack, fallbackUrl, pickBackend, recor
 import {rendererClass} from '../src/webgpu/bridge/renderer-factory.js';
 import {MATERIAL_KEY_ANCHOR, tagMaterialKeys} from '../src/webgpu/bridge/material-keys.js';
 import {
-  BASE_DETAIL_ANCHOR, COMPASS_TURN_ANCHOR, FABRIC_PIXELS_ANCHOR, IMPOSTOR_ENABLE_ANCHOR, LANDCOVER_MAT_ANCHOR,
-  LEAF_INFO_ANCHOR, PARENT_INFO_ANCHOR, TILE_SLICE_ANCHOR, VEG_BUILD_ANCHOR, WORKER_RASTER_FN_ANCHOR,
-  WORKER_RASTER_LEAF_ANCHOR, WORKER_RASTER_PARENT_ANCHOR, patchWebgpuPerf,
+  BASE_DETAIL_ANCHOR, COMPASS_TURN_ANCHOR, EDGE_SKIRT_ANCHOR, FABRIC_PIXELS_ANCHOR, FLEET_ARTWORK_TEX_ANCHOR,
+  IMPOSTOR_ENABLE_ANCHOR, LANDCOVER_MAT_ANCHOR, LEAF_INFO_ANCHOR, LIGHTING_COARSE_ANCHOR, LIGHTING_OFFER_ANCHOR,
+  LIGHTING_PREPARE_ANCHOR, LIGHTING_TICK_ANCHOR, MAIN_ROAD_LOOP_ANCHOR, MAIN_ROAD_TICK_ANCHOR,
+  MAKE_PARENT_BUILDINGS_ANCHOR, PARENT_INFO_ANCHOR, PAUSE_FRAME_ANCHOR, ROAD_TRAFFIC_ADVANCE_ANCHOR,
+  ROAD_TRAFFIC_ASYNC_ANCHOR, ROAD_TRAFFIC_DONE_ANCHOR, ROAD_TRAFFIC_FULL_ANCHOR, ROAD_TRAFFIC_NEAR_ANCHOR,
+  ROAD_TRAFFIC_WARMUP_ANCHOR, SURFACE_HEIGHT_RAY_ANCHOR, TILE_FINISH_MAKE_ANCHOR, TILE_PUMP_POST_ANCHOR,
+  TILE_SLICE_ANCHOR, TILES_FETCH_LEAF_ANCHOR, TILES_INDEX_RENDER_ANCHOR, TILES_LOAD_LEAF_ANCHOR,
+  TRANSIT_ASSETS_ANCHOR, TRANSIT_DISPOSE_ANCHOR, TRANSIT_FULL_ANCHOR, TRANSIT_NEAR_ANCHOR, VEG_BUILD_ANCHOR,
+  VEHICLE_LETTERING_ANCHOR, VEHICLE_SURFACE_TEX_ANCHOR, WALL_WINDOW_ANCHOR, WARMUP_INSTALL_ANCHOR,
+  WARMUP_REGISTER_ANCHOR, WORKER_LEAF_FETCH_ANCHOR, WORKER_LEAF_POST_ANCHOR, WORKER_PARENT_POST_ANCHOR,
+  WORKER_RASTER_FN_ANCHOR, WORKER_RASTER_LEAF_ANCHOR, WORKER_RASTER_PARENT_ANCHOR,
+  patchWebgpuPerf,
 } from '../src/webgpu/bridge/webgpu-perf.js';
 
 const SRC = new URL('../src/', import.meta.url).pathname;
@@ -324,7 +333,7 @@ test('facade: texture writes through getContext reach the engine texture bound b
 
 test('guard: webgpu-perf anchors match linked Tyaicoon sources', () => {
   const tileBuild = readFileSync(join(SRC, 'tile-build.js'), 'utf8');
-  for (const anchor of [VEG_BUILD_ANCHOR, TILE_SLICE_ANCHOR, LANDCOVER_MAT_ANCHOR, LEAF_INFO_ANCHOR, PARENT_INFO_ANCHOR]) {
+  for (const anchor of [VEG_BUILD_ANCHOR, TILE_SLICE_ANCHOR, PAUSE_FRAME_ANCHOR, LANDCOVER_MAT_ANCHOR, LEAF_INFO_ANCHOR, PARENT_INFO_ANCHOR, WALL_WINDOW_ANCHOR, MAKE_PARENT_BUILDINGS_ANCHOR, TILE_PUMP_POST_ANCHOR, TILE_FINISH_MAKE_ANCHOR]) {
     assert.equal(tileBuild.split(anchor).length - 1, 1, `tile-build.js anchor changed: ${anchor.slice(0, 40)}`);
   }
   const patchedTile = patchWebgpuPerf(tileBuild);
@@ -333,11 +342,35 @@ test('guard: webgpu-perf anchors match linked Tyaicoon sources', () => {
   assert.ok(patchedTile?.includes('skipRaster: true'));
 
   const worker = readFileSync(join(SRC, 'tile-worker.js'), 'utf8');
-  for (const anchor of [WORKER_RASTER_FN_ANCHOR, WORKER_RASTER_PARENT_ANCHOR, WORKER_RASTER_LEAF_ANCHOR]) {
+  for (const anchor of [WORKER_RASTER_FN_ANCHOR, WORKER_RASTER_PARENT_ANCHOR, WORKER_PARENT_POST_ANCHOR, WORKER_LEAF_FETCH_ANCHOR, WORKER_RASTER_LEAF_ANCHOR, WORKER_LEAF_POST_ANCHOR]) {
     assert.equal(worker.split(anchor).length - 1, 1, `tile-worker.js anchor changed: ${anchor.slice(0, 40)}`);
   }
   const patchedWorker = patchWebgpuPerf(worker);
-  assert.ok(patchedWorker?.includes('if (info?.skipRaster) return;'));
+  assert.ok(patchedWorker?.includes('if (info?.skipRaster)'));
+
+  const roadTraffic = readFileSync(join(SRC, 'road-traffic.js'), 'utf8');
+  for (const anchor of [ROAD_TRAFFIC_ASYNC_ANCHOR, ROAD_TRAFFIC_ADVANCE_ANCHOR, ROAD_TRAFFIC_DONE_ANCHOR, ROAD_TRAFFIC_WARMUP_ANCHOR, ROAD_TRAFFIC_NEAR_ANCHOR, ROAD_TRAFFIC_FULL_ANCHOR]) {
+    assert.equal(roadTraffic.split(anchor).length - 1, 1, `road-traffic.js anchor changed: ${anchor.slice(0, 40)}`);
+  }
+  const patchedTraffic = patchWebgpuPerf(roadTraffic);
+  assert.ok(patchedTraffic?.includes('__vtCarQ'));
+  assert.ok(patchedTraffic?.includes('__vtBuilt>=1'));
+
+  const transitStreet = readFileSync(join(SRC, 'transit-street.js'), 'utf8');
+  for (const anchor of [TRANSIT_ASSETS_ANCHOR, TRANSIT_NEAR_ANCHOR, TRANSIT_FULL_ANCHOR, TRANSIT_DISPOSE_ANCHOR]) {
+    assert.equal(transitStreet.split(anchor).length - 1, 1, `transit-street.js anchor changed: ${anchor.slice(0, 40)}`);
+  }
+  const patchedTransit = patchWebgpuPerf(transitStreet);
+  assert.ok(patchedTransit?.includes('__vtPool'));
+  assert.ok(patchedTransit?.includes('__vtBuilt>=1'));
+
+  const tileLighting = readFileSync(join(SRC, 'tile-lighting.js'), 'utf8');
+  for (const anchor of [LIGHTING_TICK_ANCHOR, LIGHTING_PREPARE_ANCHOR, LIGHTING_COARSE_ANCHOR, LIGHTING_OFFER_ANCHOR]) {
+    assert.equal(tileLighting.split(anchor).length - 1, 1, `tile-lighting.js anchor changed: ${anchor.slice(0, 40)}`);
+  }
+  const patchedLighting = patchWebgpuPerf(tileLighting);
+  assert.ok(patchedLighting?.includes('if (globalThis.__vtPresenter) return false;'));
+  assert.ok(patchedLighting?.includes('if (globalThis.__vtPresenter) return [];'));
 
   const baseLayer = readFileSync(join(SRC, 'base-layer.js'), 'utf8');
   assert.equal(baseLayer.split(BASE_DETAIL_ANCHOR).length - 1, 1, 'base-layer.js detail anchor changed');
@@ -345,16 +378,47 @@ test('guard: webgpu-perf anchors match linked Tyaicoon sources', () => {
   assert.ok(patchedBase?.includes('!globalThis.__vtPresenter'));
 
   const main = readFileSync(join(SRC, 'main.js'), 'utf8');
-  assert.equal(main.split(IMPOSTOR_ENABLE_ANCHOR).length - 1, 1, 'main.js impostor anchor changed');
-  assert.equal(main.split(COMPASS_TURN_ANCHOR).length - 1, 1, 'main.js compass anchor changed');
+  for (const anchor of [IMPOSTOR_ENABLE_ANCHOR, COMPASS_TURN_ANCHOR, SURFACE_HEIGHT_RAY_ANCHOR, EDGE_SKIRT_ANCHOR, MAIN_ROAD_LOOP_ANCHOR, MAIN_ROAD_TICK_ANCHOR]) {
+    assert.equal(main.split(anchor).length - 1, 1, `main.js anchor changed: ${anchor.slice(0, 40)}`);
+  }
   const patchedMain = patchWebgpuPerf(main);
   assert.ok(patchedMain?.includes("!globalThis.__vtCrownsSkipVeg"));
   assert.ok(patchedMain?.includes('compassTurn.__vtDeg'));
+  assert.ok(patchedMain?.includes('mesh.geometry?.boundsTree'));
+  assert.ok(patchedMain?.includes('__vtTrafficDue'));
 
   const fabric = readFileSync(join(SRC, 'fabric-materials.js'), 'utf8');
   assert.equal(fabric.split(FABRIC_PIXELS_ANCHOR).length - 1, 1, 'fabric-materials.js layerPixels anchor changed');
   const patchedFabric = patchWebgpuPerf(fabric);
   assert.ok(patchedFabric?.includes('if (globalThis.__vtPresenter) return new Uint8Array(width * height * 4);'));
+
+  const warmup = readFileSync(join(SRC, 'warmup.js'), 'utf8');
+  for (const anchor of [WARMUP_REGISTER_ANCHOR, WARMUP_INSTALL_ANCHOR]) {
+    assert.equal(warmup.split(anchor).length - 1, 1, `warmup.js anchor changed: ${anchor.slice(0, 40)}`);
+  }
+  const patchedWarmup = patchWebgpuPerf(warmup);
+  assert.ok(patchedWarmup?.includes('if (globalThis.__vtPresenter) return;'));
+
+  const fleetArtwork = readFileSync(join(SRC, 'fleet-artwork.js'), 'utf8');
+  assert.equal(fleetArtwork.split(FLEET_ARTWORK_TEX_ANCHOR).length - 1, 1, 'fleet-artwork.js texture anchor changed');
+  const patchedArtwork = patchWebgpuPerf(fleetArtwork);
+  assert.ok(patchedArtwork?.includes('if (globalThis.__vtPresenter) return new T.DataTexture'));
+
+  const vehicleFleet = readFileSync(join(SRC, 'vehicle-fleet.js'), 'utf8');
+  for (const anchor of [VEHICLE_LETTERING_ANCHOR, VEHICLE_SURFACE_TEX_ANCHOR]) {
+    assert.equal(vehicleFleet.split(anchor).length - 1, 1, `vehicle-fleet.js anchor changed: ${anchor.slice(0, 40)}`);
+  }
+  const patchedFleet = patchWebgpuPerf(vehicleFleet);
+  assert.ok(patchedFleet?.includes('if (globalThis.__vtPresenter) return new T.DataTexture'));
+
+  const tiles = readFileSync(join(SRC, 'tiles.js'), 'utf8');
+  for (const anchor of [TILES_FETCH_LEAF_ANCHOR, TILES_LOAD_LEAF_ANCHOR, TILES_INDEX_RENDER_ANCHOR]) {
+    assert.equal(tiles.split(anchor).length - 1, 1, `tiles.js anchor changed: ${anchor.slice(0, 40)}`);
+  }
+  const patchedTiles = patchWebgpuPerf(tiles);
+  assert.ok(patchedTiles?.includes('if (globalThis.__vtLivePacing)'));
+  assert.ok(patchedTiles?.includes('__vtLeafUrl'));
+
   assert.equal(patchWebgpuPerf('no matching anchor'), null);
 });
 

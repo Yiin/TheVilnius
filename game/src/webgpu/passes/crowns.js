@@ -1394,7 +1394,7 @@ async function build(ctx) {
     cp.end();
 
     hasCulledOnce = true;
-    queueReadback(encoder);
+    if (((frame?.index ?? 0) & 15) === 0) queueReadback(encoder);
   }
 
   const pass = {

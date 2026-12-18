@@ -893,10 +893,37 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
         }
 
         if (isInst) {
-          if (!object.boundingSphere) object.computeBoundingSphere();
-          sphere.copy(object.boundingSphere);
+          if (!object.boundingSphere) {
+            const im = object.instanceMatrix?.array;
+            if (im && n > 32) {
+              let minX = Infinity, minY = Infinity, minZ = Infinity;
+              let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+              for (let i = 0; i < n; i++) {
+                const m = i * 16;
+                const tx = im[m + 12], ty = im[m + 13], tz = im[m + 14];
+                if (tx < minX) minX = tx; if (tx > maxX) maxX = tx;
+                if (ty < minY) minY = ty; if (ty > maxY) maxY = ty;
+                if (tz < minZ) minZ = tz; if (tz > maxZ) maxZ = tz;
+              }
+              const pad = entry?.sphere?.[3] ?? object.geometry.boundingSphere?.radius ?? 25;
+              sphere.center.set((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5);
+              sphere.radius = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5 + pad;
+              object.boundingSphere = sphere.clone();
+            } else {
+              object.computeBoundingSphere();
+              sphere.copy(object.boundingSphere);
+            }
+          } else {
+            sphere.copy(object.boundingSphere);
+          }
+        } else if (object.geometry.boundingSphere) {
+          sphere.copy(object.geometry.boundingSphere);
+        } else if (entry?.sphere && entry.sphere[3] > 0) {
+          const eo = entry.origin ?? [0, 0, 0];
+          sphere.center.set(eo[0] + entry.sphere[0], eo[1] + entry.sphere[1], eo[2] + entry.sphere[2]);
+          sphere.radius = entry.sphere[3];
         } else {
-          if (!object.geometry.boundingSphere) object.geometry.computeBoundingSphere();
+          object.geometry.computeBoundingSphere();
           sphere.copy(object.geometry.boundingSphere);
         }
         const sc = sphere.center;

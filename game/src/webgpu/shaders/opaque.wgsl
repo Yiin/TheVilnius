@@ -420,6 +420,78 @@ fn opaqueFs(in : OpaqueOut, @builtin(front_facing) facing : bool) -> OpaqueTarge
   return out;
 }
 
+// Depth-only pre-pass fragment shader: resolves clipMask and classic-roof handoff discards with zero PBR work
+// so the main shade pass runs with depthCompare='equal', depthWriteEnabled=false and 100% hardware Early-Z.
+@fragment
+fn opaqueDepthFs(in : OpaqueOut) {
+  let clipThresh = select(0.99, 0.05, (in.flags & OP_FLAG_SWAPPED_ROOF) != 0u);
+  if (in.clipMask > clipThresh) {
+    discard;
+  }
+  if (isClassicRoof(in.slot, in.flags) && featureHidden(in.featureKey)) {
+    discard;
+  }
+}
+
+// Early-Z-clean main shade fragment shader (no discard): runs after opaqueDepthFs pre-pass with depthCompare='equal',
+// shading strictly the 1.00x front-most visible pixel per screen coordinate.
+@fragment
+fn opaqueShadeFs(in : OpaqueOut, @builtin(front_facing) facing : bool) -> OpaqueTargets {
+  let dpx = dpdx(in.posCam);
+  let dpy = dpdy(in.posCam);
+  let faceN = cross(dpy, dpx);
+  let faceLen2 = dot(faceN, faceN);
+  let flatN = select(vec3f(0.0, 1.0, 0.0), faceN * inverseSqrt(faceLen2), faceLen2 > 1e-12);
+  let hasVtxN = dot(in.nrm, in.nrm) > 1e-4;
+  var geomN = select(flatN, normalize(in.nrm) * select(-1.0, 1.0, facing), hasVtxN);
+  let v = -in.posCam * inverseSqrt(max(dot(in.posCam, in.posCam), 1e-8));
+  if (dot(geomN, v) < 0.0) { geomN = -geomN; }
+
+  let isVm16 = (in.flags & OP_FLAG_VM16) != 0u;
+  let isProfile = (in.flags & OP_FLAG_VM16_PROFILE) != 0u;
+  var matFlags = in.flags & 0xffffu;
+  let dist2 = dot(in.posCam, in.posCam);
+  if (isWallWindowSlot(in.slot) && !isProfile && abs(geomN.y) < 0.25 && (!isVm16 || dist2 < 90000.0)) {
+    matFlags |= VT_FLAG_WINDOW_MASK;
+  }
+
+  var baseTint = in.tintAo.rgb;
+  if (in.slot == 42u && !isVm16) {
+    let nearWhite = smoothstep(0.88, 0.98, min(baseTint.r, min(baseTint.g, baseTint.b)));
+    baseTint = mix(baseTint, vec3f(0.18, 0.23, 0.14), nearWhite * 0.95);
+  }
+
+  let si = SurfaceInput(
+    in.posCam,
+    geomN,
+    baseTint,
+    in.tintAo.a,
+    min(in.slot, MATERIAL_SLOT_COUNT - 1u),
+    matFlags,
+    in.featureKey,
+    MAT_HEIGHT_UNKNOWN,
+    vec4f(-1.0, 0.0, 0.0, 0.0),
+  );
+  var surf = surfaceAt(si);
+  let gi = groundInput(in.posCam, surf.geomNormal, surf.albedo, surf.roughness, 0.0);
+
+  if (in.slot == 42u) {
+    let g = sampleGround(gi);
+    surf.albedo = g.albedo;
+    surf.roughness = g.roughness;
+    surf.normal = g.normal;
+    surf.ao *= g.ao;
+  }
+
+  let color = shadeSurface(surf, in.posCam, in.clip);
+
+  var out : OpaqueTargets;
+  out.hdr = vec4f(color, 1.0);
+  out.motion = vec4f(motionOf(in.currNj, in.prevNj), 0.0, 1.0);
+  out.normal = vec4f(octEncodeZ(surf.normal) * 0.5 + 0.5, surf.roughness, 1.0);
+  return out;
+}
+
 // --- River Mirror Reflection Entry Points (passes/water.js encodeReflection) ---
 
 @vertex

@@ -35,7 +35,7 @@ const MiB = 1024 * 1024;
 export const STREAM = Object.freeze({
   concurrency: 4,             // fetches in flight, all kinds together (header probes included)
   probeConcurrency: 2,        // of those, roof header probes
-  uploadBytesPerFrame: 512 * 1024,
+  uploadBytesPerFrame: 32 * 1024,
   moveStepM: 32,              // the wanted sets are recomputed when the camera crosses a step, or a load finishes
   skyvisLayers: 96,           // 2d-array layers: 96 x 264,196 B = 24.2 MiB
   skyvisRadiusM: 2500,
@@ -384,7 +384,8 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
     const queues = layers.map((layer) => layer.wanted.filter((k) => !layer.resident.has(k) && !layer.loading.has(k)
       && !failed.has(layer.candidates.get(k).file))
       .map((k) => [layer, k]));
-    for (let i = 0; inflight.size < opts.concurrency && queues.some((q) => q.length); i = (i + 1) % queues.length) {
+    const conc = globalThis.__vtLivePacing ? 1 : opts.concurrency;
+    for (let i = 0; inflight.size < conc && queues.some((q) => q.length); i = (i + 1) % queues.length) {
       const next = queues[i].shift();
       if (next) startJob(next[0], next[1]);
     }
@@ -467,24 +468,62 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
     },
     async load(c, signal) {
       const page = parseSkyvisPage(await fetchVerified(c.file, {signal, sha256: c.sha256, bytes: c.bytes}));
-      return {bytes: SKYVIS_PAGE_BYTES, apply: () => placePage(c, page)};
+      return createSkyvisUploadJob(c, page);
     },
     evict(entry) { releasePage(entry.sha256); rebuildLeaves(); },
   });
 
-  function placePage(c, page) {
-    let slot = layerBySha.get(c.sha256);
-    if (!slot) {
-      if (!freeLayers.length && !evictUnwanted(skyLayer, () => !freeLayers.length)) return false;
-      slot = {layer: freeLayers.shift(), refs: 0};
-      layerBySha.set(c.sha256, slot);
-      device.queue.writeTexture({texture: skyTexture, origin: [0, 0, slot.layer]}, page,
-        {bytesPerRow: SKYVIS_TEXELS * 4, rowsPerImage: SKYVIS_TEXELS}, [SKYVIS_TEXELS, SKYVIS_TEXELS, 1]);
-    }
-    slot.refs++;
-    skyLayer.resident.set(c.key, {column: c.column, row: c.row, sha256: c.sha256});
-    rebuildLeaves();
-    return true;
+  function createSkyvisUploadJob(c, page) {
+    const rowBytes = SKYVIS_TEXELS * 4;
+    let slot = null, row = 0, allocated = false;
+    const cancel = () => {
+      if (allocated && slot) {
+        layerBySha.delete(c.sha256);
+        freeLayers.push(slot.layer);
+        slot = null;
+        allocated = false;
+      }
+    };
+    return {
+      bytes: SKYVIS_PAGE_BYTES,
+      get remaining() { return (SKYVIS_TEXELS - row) * rowBytes; },
+      cancel,
+      step(maxBytes) {
+        if (!slot) {
+          const existing = layerBySha.get(c.sha256);
+          if (existing) {
+            existing.refs++;
+            skyLayer.resident.set(c.key, {column: c.column, row: c.row, sha256: c.sha256});
+            rebuildLeaves();
+            row = SKYVIS_TEXELS;
+            return {status: 'done', bytes: 0};
+          }
+          if (!freeLayers.length && !evictUnwanted(skyLayer, () => !freeLayers.length)) {
+            return {status: 'retry', bytes: 0};
+          }
+          slot = {layer: freeLayers.shift(), refs: 0};
+          layerBySha.set(c.sha256, slot);
+          allocated = true;
+        }
+        const maxRows = opts.sliceSkyvis ? Math.max(16, Math.floor(maxBytes / rowBytes)) : SKYVIS_TEXELS;
+        const rows = Math.min(SKYVIS_TEXELS - row, maxRows);
+        const startByte = row * rowBytes;
+        const sliceBytes = rows * rowBytes;
+        device.queue.writeTexture(
+          {texture: skyTexture, origin: [0, row, slot.layer]},
+          row === 0 && rows === SKYVIS_TEXELS ? page : page.subarray(startByte, startByte + sliceBytes),
+          {bytesPerRow: rowBytes, rowsPerImage: rows},
+          [SKYVIS_TEXELS, rows, 1],
+        );
+        row += rows;
+        if (row < SKYVIS_TEXELS) return {status: 'more', bytes: sliceBytes};
+        slot.refs++;
+        allocated = false;
+        skyLayer.resident.set(c.key, {column: c.column, row: c.row, sha256: c.sha256});
+        rebuildLeaves();
+        return {status: 'done', bytes: sliceBytes};
+      },
+    };
   }
 
   function releasePage(sha) {
@@ -621,7 +660,9 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
   let probing = 0;
   const probeLayer = {   // not a residency layer: reads the headers of unplaced roof leaves in index order
     pump() {
-      while (inflight.size < opts.concurrency && probing < opts.probeConcurrency && roofProbe.length) {
+      const conc = globalThis.__vtLivePacing ? 1 : opts.concurrency;
+      const pConc = globalThis.__vtLivePacing ? 1 : opts.probeConcurrency;
+      while (inflight.size < conc && probing < pConc && roofProbe.length) {
         const c = roofProbe.shift();
         if (failed.has(c.file)) continue;
         const controller = new AbortController();
@@ -850,6 +891,9 @@ export function createRenderAssets({device, vram = {track, untrack}, baseUrl = R
       if (!skipUploads && uploads.length) drainUploads();
       stats.lastUpdateMs = now() - t0;
     },
+
+    pendingUploads() { return disposed ? 0 : uploads.length + inflight.size; },
+    hasPending() { return !disposed && (uploads.length > 0 || inflight.size > 0); },
 
     stats() {
       return {...stats, inflight: inflight.size, queuedUploads: uploads.length, failed: failed.size,

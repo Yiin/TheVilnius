@@ -28,7 +28,7 @@ const CNT_TILE_DROP    : u32 = 3u;   // light-tile pairs beyond TILE_CANDIDATES
 const CNT_CULLED_IN    : u32 = 4u;   // lights that passed the cull
 const CNT_HIST         : u32 = 8u;   // 256 importance bins
 const HIST_BINS        : u32 = 256u;
-const TILE_CANDIDATES  : u32 = 1024u;
+const TILE_CANDIDATES  : u32 = 256u;
 
 @group(1) @binding(0) var<uniform> params : CullParams;
 @group(1) @binding(1) var<storage, read> resident : array<Light>;
@@ -185,6 +185,7 @@ fn lightCompact(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invoca
 
 var<workgroup> candKey : array<u32, TILE_CANDIDATES>;
 var<workgroup> candInfo : array<u32, TILE_CANDIDATES>;   // visible index | slice lo << 14 | slice hi << 19
+var<workgroup> candPosR : array<vec4f, TILE_CANDIDATES>; // view-space xyz, radius w (precomputed once for all 24 slices)
 var<workgroup> candCount : atomic<u32>;
 var<workgroup> candTotal : u32;
 var<workgroup> tileBins : array<atomic<u32>, HIST_BINS>;
@@ -253,28 +254,40 @@ fn clusterAssign(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_ind
   let n = min(workgroupUniformLoad(&candTotal), TILE_CANDIDATES);
 
   // 3. Bitonic sort, strongest key first. Padding keys are 0 and sort last.
-  var size = 2u;
-  while (size < n) { size <<= 1u; }
-  for (var i = n + lid; i < size; i += 64u) { candKey[i] = 0u; }
-  workgroupBarrier();
-  for (var k = 2u; k <= size; k <<= 1u) {
-    for (var j = k >> 1u; j > 0u; j >>= 1u) {
-      for (var t = lid; t < size / 2u; t += 64u) {
-        let a = (t / j) * 2u * j + t % j;
-        let b = a + j;
-        let ka = candKey[a];
-        let kb = candKey[b];
-        if ((ka < kb) == ((a & k) == 0u)) {
-          candKey[a] = kb;
-          candKey[b] = ka;
-          let ia = candInfo[a];
-          candInfo[a] = candInfo[b];
-          candInfo[b] = ia;
+  if (n > 1u) {
+    var size = 2u;
+    while (size < n) { size <<= 1u; }
+    for (var i = n + lid; i < size; i += 64u) { candKey[i] = 0u; }
+    workgroupBarrier();
+    for (var k = 2u; k <= size; k <<= 1u) {
+      for (var j = k >> 1u; j > 0u; j >>= 1u) {
+        for (var t = lid; t < size / 2u; t += 64u) {
+          let a = (t / j) * 2u * j + t % j;
+          let b = a + j;
+          let ka = candKey[a];
+          let kb = candKey[b];
+          if ((ka < kb) == ((a & k) == 0u)) {
+            candKey[a] = kb;
+            candKey[b] = ka;
+            let ia = candInfo[a];
+            candInfo[a] = candInfo[b];
+            candInfo[b] = ia;
+          }
         }
+        workgroupBarrier();
       }
-      workgroupBarrier();
     }
   }
+
+  // 3b. Pre-transform sorted candidate positions into view space once across all 64 threads (saves 24x global reads).
+  for (var c = lid; c < n; c += 64u) {
+    let id = candInfo[c] & 0x3fffu;
+    let lamp = visibleLights[id];
+    let rr = f32((lamp.packed >> 16u) & 0xffu) * 0.25;
+    let vp = vec3f(dot(params.viewX.xyz, lamp.pos), dot(params.viewY.xyz, lamp.pos), -dot(params.viewZ.xyz, lamp.pos));
+    candPosR[c] = vec4f(vp, rr);
+  }
+  workgroupBarrier();
 
   // 4. One thread per depth slice takes its first CLUSTER_MAX_LIGHTS lights in key order.
   let grid = frame.clusters;
@@ -299,11 +312,11 @@ fn clusterAssign(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_ind
     for (var c = 0u; c < n; c++) {
       let info = candInfo[c];
       if (lid < ((info >> 14u) & 31u) || lid > ((info >> 19u) & 31u)) { continue; }
-      let id = info & 0x3fffu;
-      let lamp = visibleLights[id];
-      let rr = f32((lamp.packed >> 16u) & 0xffu) * 0.25;
-      let vp = vec3f(dot(params.viewX.xyz, lamp.pos), dot(params.viewY.xyz, lamp.pos), -dot(params.viewZ.xyz, lamp.pos));
+      let pr = candPosR[c];
+      let vp = pr.xyz;
+      let rr = pr.w;
       if (boxDistSq(vp, boxLo, boxHi) > rr * rr) { continue; }
+      let id = info & 0x3fffu;
       if (m < CLUSTER_MAX_LIGHTS) {
         if ((m & 1u) == 0u) {
           word = id;

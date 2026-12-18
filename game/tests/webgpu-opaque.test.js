@@ -302,7 +302,7 @@ test('opaque createPass returns null on minimal devices, rebuilds group 0 on tex
   assert.equal(typeof pass.encodeShadow, 'function');
   assert.equal(typeof pass.encodeReflection, 'function');
   assert.equal(typeof pass.encodeLate, 'function');
-  assert.equal(device.log.filter((e) => e.type === 'renderPipeline').length, 8);
+  assert.equal(device.log.filter((e) => e.type === 'renderPipeline').length, 14);
 
   const uniforms = device.createBuffer({label: 'frame', size: 512, usage: 0x40});
   const makeFrame = (index) => ({
@@ -482,11 +482,9 @@ test('createEngine syncs VT36 detail + VM16 massing, drains onUploadCallback bef
   renderer.render(scene, camera); // upload new geometries
   renderer.render(scene, camera); // cache miss + full upload
   const instBefore = device.log.filter((e) => e.type === 'writeBuffer' && e.a[0]?.label === 'vt:drawlists/instances');
-  renderer.render(scene, camera); // steady frame: static 24 instances skipped, only dynamic tail uploaded
+  renderer.render(scene, camera); // steady frame: static InstancedMesh + static non-instanced meshes all reside in static arena
   const instAfter = device.log.filter((e) => e.type === 'writeBuffer' && e.a[0]?.label === 'vt:drawlists/instances');
-  const lastWrite = instAfter[instAfter.length - 1];
-  assert.equal(instAfter.length, instBefore.length + 1);
-  assert.equal(lastWrite.a[1], 24 * 64, 'steady frame skips static InstancedMesh bytes and writes only dynamic tail');
+  assert.equal(instAfter.length, instBefore.length, 'steady all-static frame skips redundant instance writes');
   assert.equal(river.bin, BIN.WATER, 'hydrography river tagged BIN.WATER for passes/water.js');
   assert.ok(!engine.scene.drawBuffers.draws.some((d) => d.object === skirt), 'Tile edge skirt filtered out');
 
@@ -571,13 +569,13 @@ test('opaque caches GPURenderBundle for resident roofs and rebuilds only on roof
     pass.encode(device.createCommandEncoder({label: `f${i}`}), f);
   }
   const afterSteady = bundlesRecorded;
-  assert.equal(afterSteady, 2, 'roof bundle recorded on frame 0 and AO-ready frame 1, then reused on frames 2 & 3');
+  assert.equal(afterSteady, 4, 'z-prepass + shade roof bundles recorded on frame 0 and AO-ready frame 1, then reused on frames 2 & 3');
 
   roofsVer = 2;
   const f4 = makeFrame(4);
   pass.prepare(f4);
   pass.encode(device.createCommandEncoder({label: 'f4'}), f4);
-  assert.equal(bundlesRecorded, 3, 'roof bundle rebuilt after roofs.version increment');
+  assert.equal(bundlesRecorded, 6, 'z-prepass + shade roof bundles rebuilt after roofs.version increment');
 
   pass.dispose();
   targets.dispose();

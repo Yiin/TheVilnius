@@ -45,7 +45,7 @@ export const GROUND_DEFAULTS = Object.freeze({
   fadeMs: 350,
   maxOrthoInflight: 1,
   maxNearInflight: 6,
-  uploadBytesPerFrame: 512 << 10,           // near-ground bytes per frame; at most one ortho sheet per frame
+  uploadBytesPerFrame: 256 << 10,           // near-ground bytes per frame; at most one ortho strip per frame
   tileMetres: 500,
 });
 
@@ -280,6 +280,58 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
   const state = {available: false, version: 0, disposed: false, flags: 0};
   const stats = {orthoResident: 0, nearResident: 0, fetched: 0, fetchedBytes: 0, failed: 0, uploads: 0, uploadSteps: 0, evictions: 0,
     lastUpdateMs: 0, bytes: 0};
+  const useWorker = typeof Worker === 'function' && decodeImage === decodeSheetImage && inflate === inflateZlib;
+  let decodeWorker = null, workerNextId = 1;
+  const workerJobs = new Map();
+  function getWorker() {
+    if (!useWorker || state.disposed) return null;
+    if (!decodeWorker) {
+      try {
+        decodeWorker = new Worker(new URL('./ground-decode-worker.js', import.meta.url), {type: 'module'});
+        decodeWorker.onmessage = (e) => {
+          const {id, ok, levels, texels, error} = e.data;
+          const job = workerJobs.get(id);
+          if (!job) { if (levels) closeLevels(levels); return; }
+          workerJobs.delete(id);
+          if (ok) job.resolve(levels ?? texels);
+          else job.reject(new Error(error || 'ground decode worker failed'));
+        };
+        decodeWorker.onerror = (err) => {
+          const msg = err?.message || 'ground decode worker error';
+          for (const [, job] of workerJobs) job.reject(new Error(msg));
+          workerJobs.clear();
+          decodeWorker?.terminate?.();
+          decodeWorker = null;
+        };
+      } catch {
+        decodeWorker = null;
+      }
+    }
+    return decodeWorker;
+  }
+  function decodeSheetOffThread(bytes, size, levels) {
+    const w = getWorker();
+    if (!w) return decodeImage(bytes, size, levels);
+    const id = workerNextId++;
+    const buf = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer : bytes.slice().buffer;
+    return new Promise((resolve, reject) => {
+      workerJobs.set(id, {resolve, reject});
+      w.postMessage({id, type: 'sheet', buffer: buf, size, levels}, [buf]);
+    });
+  }
+  function decodeNearOffThread(bytes, n, ox, oz) {
+    const w = getWorker();
+    if (!w) return null;
+    const id = workerNextId++;
+    const buf = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer : bytes.slice().buffer;
+    return new Promise((resolve, reject) => {
+      workerJobs.set(id, {resolve, reject});
+      w.postMessage({id, type: 'near', buffer: buf, n, ox, oz}, [buf]);
+    });
+  }
+
   let loading = null;
   let ortho = null, near = null, side = 0, dir = null;
   let dirty = null;          // [y0, y1) directory rows to upload
@@ -345,8 +397,9 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
       for (const p of s.wanted) s.lastWanted.set(p.key, frameNo);
     };
     s.pump = () => {
+      const inflightCap = globalThis.__vtLivePacing ? 1 : maxInflight;
       for (const p of s.wanted) {
-        if (s.loading.size >= maxInflight) break;
+        if (s.loading.size >= inflightCap) break;
         if (s.resident.has(p.key) || s.loading.has(p.key) || s.failed.has(p.key) || s.active?.page.key === p.key || s.ready.some((r) => r.page.key === p.key)) continue;
         s.loading.add(p.key);
         load(p).then((payload) => {
@@ -476,14 +529,16 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
 
     if (ortho?.sheets.length) {
       const sheetBytes = layerBytes(opts.orthoSize, orthoLevels);
-      // Slice large (2048px) ortho sheets into <= 1 MiB horizontal strips per frame so copyExternalImageToTexture never stalls frames.
+      // Slice large (2048px) ortho sheets into <= 32 KiB horizontal strips per frame so DawnWire never stalls.
       const orthoStep = opts.orthoSize >= 512 ? (job) => {
         const levels = job.payload;
+        const stripCap = opts.orthoSize > 512 ? (32 << 10) : (1 << 20);
         let bytes = 0;
         while (job.mip < levels.length) {
           const s = Math.max(1, opts.orthoSize >> job.mip);
-          if (s >= 512) {
-            const maxRows = Math.max(64, Math.floor((1 << 20) / (s * 4)));
+          const mipBytes = s * s * 4;
+          if (mipBytes > stripCap) {
+            const maxRows = Math.max(4, Math.floor(stripCap / (s * 4)));
             const rows = Math.min(s - job.row, maxRows);
             uploadLevelStrip(pages.orthoPages.texture, job.layer, levels[job.mip], job.mip, job.row, rows);
             bytes += rows * s * 4;
@@ -492,26 +547,46 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
             break;
           }
           uploadLevelStrip(pages.orthoPages.texture, job.layer, levels[job.mip], job.mip, 0, s);
-          bytes += s * s * 4;
+          bytes += mipBytes;
           job.mip++;
           job.row = 0;
+          if (bytes >= stripCap) break;
         }
         return {bytes, done: job.mip >= levels.length};
       } : null;
       streams.push(Object.assign(createStream({name: 'orthophoto', firstLayer: 1, capacity: opts.orthoSheetLayers,
         maxInflight: opts.maxOrthoInflight, perFrame: 1, entryTexel: (p) => orthoEntryTexel(ortho, p.col, p.row),
-        load: async (p) => decodeImage(await fetchBytes(`${base}${p.file}`), opts.orthoSize, orthoLevels),
+        load: async (p) => decodeSheetOffThread(await fetchBytes(`${base}${p.file}`), opts.orthoSize, orthoLevels),
         upload: (layer, levels) => uploadLevels(pages.orthoPages.texture, layer, levels),
         uploadStep: orthoStep,
         release: closeLevels, bytesOf: () => sheetBytes}), {kind: 'ortho'}));
     }
     if (near) {
       const tileBytes = side * side * 4;
+      const nearStep = opts.sliceNear && side > 64 ? (job) => {
+        const rowBytes = side * 4;
+        const maxRows = Math.max(16, Math.floor((32 << 10) / rowBytes));
+        const rows = Math.min(side - job.row, maxRows);
+        const startByte = job.row * rowBytes;
+        const sliceBytes = rows * rowBytes;
+        const texels = job.payload;
+        device.queue.writeTexture(
+          {texture: pages.nearGroundPages.texture, origin: [0, job.row, job.layer]},
+          job.row === 0 && rows === side ? texels : texels.subarray(startByte, startByte + sliceBytes),
+          {bytesPerRow: rowBytes, rowsPerImage: rows},
+          [side, rows, 1],
+        );
+        job.row += rows;
+        return {done: job.row >= side, bytes: sliceBytes};
+      } : null;
       streams.push(Object.assign(createStream({name: 'near-ground', firstLayer: 1, capacity: opts.nearLayers,
-        maxInflight: opts.maxNearInflight, perFrame: Infinity, entryTexel: (p) => nearEntryTexel(ortho, near, p.c, p.r),
+        maxInflight: opts.maxNearInflight, perFrame: nearStep ? 1 : Infinity, entryTexel: (p) => nearEntryTexel(ortho, near, p.c, p.r),
         load: async (p) => {
-          const decoded = await decodeNgc1(await fetchBytes(`${base}near-ground/${p.file}`, p.bytes), inflate);
+          const rawBytes = await fetchBytes(`${base}near-ground/${p.file}`, p.bytes);
           const ox = p.c * near.tileMetres - near.cellM, oz = p.r * near.tileMetres - near.cellM;
+          const workerPromise = decodeNearOffThread(rawBytes, near.n, ox, oz);
+          if (workerPromise) return workerPromise;
+          const decoded = await decodeNgc1(rawBytes, inflate);
           if (decoded.n !== near.n || decoded.cellM !== near.cellM || Math.abs(decoded.x0 - ox) > 0.01 || Math.abs(decoded.z0 - oz) > 0.01) {
             throw new Error(`header n ${decoded.n} cell ${decoded.cellM} at (${decoded.x0}, ${decoded.z0}), expected ${near.n} ${near.cellM} at (${ox}, ${oz})`);
           }
@@ -519,6 +594,7 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
         },
         upload: (layer, texels) => device.queue.writeTexture({texture: pages.nearGroundPages.texture, origin: [0, 0, layer]}, texels,
           {bytesPerRow: side * 4, rowsPerImage: side}, [side, side, 1]),
+        uploadStep: nearStep,
         release: () => {}, bytesOf: () => tileBytes}), {kind: 'near'}));
     }
     state.available = true;
@@ -591,11 +667,15 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
         lastPlan = [x, z];
       }
       let budget = skipUploads ? 0 : opts.uploadBytesPerFrame;
+      let uploadedOrtho = false;
       for (const s of streams) {
         s.pump();
         if (!skipUploads) {
-          if (s.kind === 'ortho') s.upload(t0, Infinity);   // one sheet per frame: GPU-side bitmap copies
-          else budget -= s.upload(t0, budget);
+          if (s.kind === 'ortho') {
+            if (s.upload(t0, Infinity) >= (opts.sliceNear ? 1 : (64 << 10))) uploadedOrtho = true;
+          } else if (!uploadedOrtho) {
+            budget -= s.upload(t0, budget);
+          }
         }
         s.fade(t0);
       }
@@ -603,9 +683,28 @@ export function createGround({device, vram = {track, untrack}, fetch: fetchFn = 
       flush();
       stats.lastUpdateMs = now() - t0;
     },
+    pendingUploads() {
+      if (!state.available || state.disposed) return 0;
+      let n = 0;
+      for (const s of streams) n += (s.active ? 1 : 0) + s.ready.length + s.loading.size;
+      return n;
+    },
+    hasPending() {
+      if (!state.available || state.disposed) return false;
+      for (const s of streams) {
+        if (s.active || s.ready.length > 0 || s.loading.size > 0) return true;
+      }
+      return false;
+    },
     dispose() {
       state.disposed = true;
       state.available = false;
+      if (decodeWorker) {
+        for (const [, job] of workerJobs) job.reject(new Error('disposed'));
+        workerJobs.clear();
+        decodeWorker.terminate?.();
+        decodeWorker = null;
+      }
       for (const s of streams) s.dispose();
       for (const p of Object.values(pages)) p.texture.destroy?.();
       untrackAll();

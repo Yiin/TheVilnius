@@ -424,9 +424,9 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       bankBytesByKind: {VT36: Math.min(maxBufSize, VT36_PREFERRED_BANK_BYTES)},
     }),
     textures: createTextures({device}),
-    ground: createGround({device}),
+    ground: createGround({device, options: {sliceNear: true}}),
     lights: createLights(),
-    renderAssets: createRenderAssets({device}),
+    renderAssets: createRenderAssets({device, stream: {sliceSkyvis: true}}),
   };
   const sceneSync = createSceneSync({pool: pools.geometry});
   const camera = createCamera();
@@ -644,11 +644,13 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     );
   }
 
+  const MIN_BUF_CAP = {records: 2048 * DRAW_RECORD_BYTES, instances: 32768 * INSTANCE_BYTES, origins: 512 * ORIGIN_BYTES};
   function growBuf(key, label, needBytes) {
     const capKey = `${key}Cap`, bytesKey = `${key}Bytes`;
     if (gpu[key] && needBytes <= gpu[capKey]) return false;
     if (gpu[key]) { gpu[key].destroy?.(); untrack(label, gpu[bytesKey]); }
-    const cap = Math.max(256, 2 ** Math.ceil(Math.log2(Math.max(1, needBytes))));
+    const floor = MIN_BUF_CAP[key] ?? 256;
+    const cap = Math.max(floor, 2 ** Math.ceil(Math.log2(Math.max(1, needBytes))));
     gpu[key] = device.createBuffer({label: `vt:${label}`, size: cap, usage: BUFFER_STORAGE | BUFFER_COPY_DST});
     gpu[capKey] = cap;
     gpu[bytesKey] = cap;
@@ -843,14 +845,15 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   }
 
   // Persistent static arena for large static InstancedMeshes (> 16 instances: trees, crowns, leaf sprays, poles),
-  // plus a zero-alloc per-object cache for static non-instanced tile/massing meshes (buildings, roads, ground).
+  // plus static non-instanced tile/massing meshes (buildings, roads, ground) so their instances upload ONCE.
   const MAX_STATIC_INSTANCES = 750_000;
-  const MAX_DEFER_MS_PER_FRAME = 0.35;
-  const MAX_ENQUEUE_PER_FRAME = 2;
+  const MAX_DEFER_MS_PER_FRAME = 0.7;
+  const MAX_ENQUEUE_PER_FRAME = 6;
   const EMPTY_SYNC_SCENE = {children: [], add() {}};
   let instCache = new WeakMap();
   let staticMeshCache = new WeakMap();
   let staticInstNext = 0, staticOrigNext = 0;
+  let staticOriginMap = new Map();
 
   const dynamicCache = new WeakMap();
   function isDynamicObject(obj) {
@@ -904,11 +907,28 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     next.set(arr);
     return next;
   };
+  function allocStaticOrigin(ox, oy, oz) {
+    const key = `${ox},${oy},${oz}`;
+    const existing = staticOriginMap.get(key);
+    if (existing !== undefined) return existing;
+    const idx = staticOrigNext++;
+    staticOriginsWorld = ensureOrig(staticOriginsWorld, staticOrigNext * 3);
+    staticOriginsWorld[idx * 3] = ox;
+    staticOriginsWorld[idx * 3 + 1] = oy;
+    staticOriginsWorld[idx * 3 + 2] = oz;
+    staticOriginMap.set(key, idx);
+    return idx;
+  }
+
   function resetStaticArena() {
     instCache = new WeakMap();
+    staticMeshCache = new WeakMap();
     staticInstNext = 0;
     staticOrigNext = 0;
+    staticOriginMap = new Map();
     staticDirtyUploads = [];
+    lastDynInstWords = 0;
+    lastDynInstBase = -1;
   }
 
   function materialVisMask(mat) {
@@ -966,13 +986,11 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     singleDrawArg[0] = obj;
     const s = sceneSync.frame(EMPTY_SYNC_SCENE, threeCamera, {draws: singleDrawArg, renderer: facade ?? null});
     const recCount = s.recordCount, instCount = s.instanceCount;
-    let instBase, instCap, origBase, origCap;
-    if (hit && instCount <= hit.instCap && recCount <= hit.origCap) {
+    let instBase, instCap;
+    if (hit && instCount <= hit.instCap) {
       instBase = hit.instBase; instCap = hit.instCap;
-      origBase = hit.origBase; origCap = hit.origCap;
     } else {
       instBase = staticInstNext; instCap = instCount; staticInstNext += instCount;
-      origBase = staticOrigNext; origCap = recCount; staticOrigNext += recCount;
     }
 
     const records = new Uint8Array(s.records.slice(0, recCount * DRAW_RECORD_BYTES));
@@ -981,11 +999,11 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     const instU32 = new Uint32Array(instances.buffer);
     const NO_INST = WGSL_CONSTANTS.NO_INSTANCE;
 
-    // Pre-patch permanent originIndex, prevOrigin, firstInst, and extra slotFlags once per mesh load.
+    // Pre-patch permanent deduplicated originIndex, prevOrigin, firstInst, and extra slotFlags once per mesh load.
     for (let r = 0; r < recCount; r++) {
       const localFirst = recU32[r * 16 + 8];
       const localCount = recU32[r * 16 + 9];
-      const origIdx = origBase + r;
+      const origIdx = allocStaticOrigin(s.origins[r * 3], s.origins[r * 3 + 1], s.origins[r * 3 + 2]);
       recU32[r * 16 + 4] = origIdx;
       recU32[r * 16 + 8] = localFirst === NO_INST ? NO_INST : instBase + localFirst;
       recU32[r * 16 + 14] = origIdx;
@@ -996,10 +1014,6 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       }
     }
 
-    if (recCount > 0) {
-      staticOriginsWorld = ensureOrig(staticOriginsWorld, (origBase + recCount) * 3);
-      staticOriginsWorld.set(s.origins, origBase * 3);
-    }
     if (instCount > 0) {
       mergeInstBuf = ensureBuf(mergeInstBuf, (instBase + instCount) * INSTANCE_BYTES);
       new Uint8Array(mergeInstBuf).set(instances, instBase * INSTANCE_BYTES);
@@ -1008,7 +1022,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     const entryObj = {
       count: obj.count, imVer, icVer, baseVertex: entry.baseVertex, firstIndex: entry.firstIndex, matVis,
       e0: e[0], e5: e[5], e10: e[10], e12: e[12], e13: e[13], e14: e[14],
-      instBase, instCap, origBase, origCap, misses: hit?.misses ?? 0,
+      instBase, instCap, misses: hit?.misses ?? 0,
       recordCount: recCount, instanceCount: instCount,
       isFoliage: recCount > 0 && s.binStart[BIN.FOLIAGE + 1] > s.binStart[BIN.FOLIAGE],
       cx: recCount > 0 ? s.origins[0] + (obj.boundingSphere?.center?.x ?? 0) : e[12],
@@ -1046,29 +1060,52 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     singleDrawArg[0] = obj;
     const s = sceneSync.frame(EMPTY_SYNC_SCENE, threeCamera, {draws: singleDrawArg, renderer: facade ?? null});
     const recCount = s.recordCount, instCount = s.instanceCount;
+    const hasWire = recCount > 0 && s.draws.some((d) => d.slot === SLOT['wire']);
     const records = recCount ? new Uint8Array(s.records.slice(0, recCount * DRAW_RECORD_BYTES)) : null;
     const instances = instCount ? new Uint8Array(s.instances.slice(0, instCount * INSTANCE_BYTES)) : null;
     const recU32 = records ? new Uint32Array(records.buffer) : null;
     const instU32 = instances ? new Uint32Array(instances.buffer) : null;
-    const origins = recCount ? new Float64Array(s.origins) : null;
-    if (recU32) {
+    const NO_INST = WGSL_CONSTANTS.NO_INSTANCE;
+
+    let instBase = 0, instCap = 0;
+    if (!hasWire && recCount > 0) {
+      if (hit && instCount <= hit.instCap && hit.inArena) {
+        instBase = hit.instBase; instCap = hit.instCap;
+      } else {
+        instBase = staticInstNext; instCap = instCount; staticInstNext += instCount;
+      }
       for (let r = 0; r < recCount; r++) {
+        const localFirst = recU32[r * 16 + 8];
+        const localCount = recU32[r * 16 + 9];
+        const origIdx = allocStaticOrigin(s.origins[r * 3], s.origins[r * 3 + 1], s.origins[r * 3 + 2]);
+        recU32[r * 16 + 4] = origIdx;
+        recU32[r * 16 + 8] = localFirst === NO_INST ? NO_INST : instBase + localFirst;
+        recU32[r * 16 + 14] = origIdx;
         const extra = computeExtraFlag(s.draws[r]);
         if (extra) recU32[r * 16 + 11] = (recU32[r * 16 + 11] | extra) >>> 0;
+        if (localFirst !== NO_INST && instU32) {
+          for (let k = 0; k < localCount; k++) instU32[(localFirst + k) * 16 + 12] = origIdx;
+        }
+      }
+      if (instCount > 0) {
+        mergeInstBuf = ensureBuf(mergeInstBuf, (instBase + instCount) * INSTANCE_BYTES);
+        new Uint8Array(mergeInstBuf).set(instances, instBase * INSTANCE_BYTES);
       }
     }
     const bs = obj.geometry.boundingSphere;
     const entryObj = {
       baseVertex: entry.baseVertex, firstIndex: entry.firstIndex, matVis, drStart, drCount, matColor,
       e0: e[0], e5: e[5], e10: e[10], e12: e[12], e13: e[13], e14: e[14], misses: hit?.misses ?? 0,
+      instBase, instCap, inArena: !hasWire && recCount > 0,
       recordCount: recCount, instanceCount: instCount,
       isFoliage: recCount > 0 && s.binStart[BIN.FOLIAGE + 1] > s.binStart[BIN.FOLIAGE],
-      hasWire: recCount > 0 && s.draws.some((d) => d.slot === SLOT['wire']),
+      hasWire,
       cx: e[12] + (bs?.center?.x ?? 0),
       cz: e[14] + (bs?.center?.z ?? 0),
-      records, instances, recU32, instU32, origins, draws: s.draws.slice(), binStart: new Uint32Array(s.binStart),
+      records, instances, recU32, draws: s.draws.slice(), binStart: new Uint32Array(s.binStart),
     };
     staticMeshCache.set(obj, entryObj);
+    if (!hasWire && instCount > 0) staticDirtyUploads.push(entryObj);
     return entryObj;
   }
 
@@ -1142,8 +1179,11 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     geometry.addEventListener?.('dispose', onDispose);
   }
 
-  function flushDisposedBuildings() {
+  let lastBuildingFlushFrame = -100;
+  function flushDisposedBuildings(idle = false) {
     if (!activeBuildingsDirty) return;
+    if (!idle && frameIndex - lastBuildingFlushFrame < 30) return;
+    lastBuildingFlushFrame = frameIndex;
     activeBuildingsDirty = false;
     activeBuildingsMap.clear();
     for (const {wy, meta} of registeredBuildingGeos.values()) {
@@ -1176,17 +1216,21 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   const mergedBinStart = new Uint32Array(BIN.COUNT + 1);
   const EMPTY_ORIGINS = new Float64Array(0);
   const EMPTY_BIN_START = new Uint32Array(BIN.COUNT + 1);
+  let deferredDrawsPending = 0;
 
-  function syncDraws(threeScene, threeCamera, draws, facade) {
+  function syncDraws(threeScene, threeCamera, draws, facade, {idle = false} = {}) {
     syncCrownsCoverage();
     flushDisposedBuildings();
+    deferredDrawsPending = 0;
     if (!draws.length) {
       return sceneSync.frame(threeScene, threeCamera, {renderer: facade ?? null});
     }
     if (staticInstNext > MAX_STATIC_INSTANCES) resetStaticArena();
 
-    const deferStart = now();
+    let enqueueMs = 0;
     const coldStart = !lastSynced || lastSynced.recordCount === 0;
+    const maxEnq = idle ? 16 : MAX_ENQUEUE_PER_FRAME;
+    const maxDeferMs = idle ? 1.5 : MAX_DEFER_MS_PER_FRAME;
     const suppressTrees = Boolean(scene.crownsResident && scene.crownsCoverage?.archetypesReady);
     fastDraws.length = 0;
     cachedInstList.length = 0;
@@ -1212,11 +1256,14 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       let entry = pools.geometry.get(geo);
       if (!entry) {
         if (rejectedGeos.has(geo)) continue;
-        if (coldStart || (enqueuedThisFrame < MAX_ENQUEUE_PER_FRAME && (now() - deferStart) < MAX_DEFER_MS_PER_FRAME)) {
+        if (coldStart || (enqueuedThisFrame < maxEnq && enqueueMs < maxDeferMs)) {
+          const tE = now();
           entry = enqueueGeometry(geo, obj);
           if (entry && coldStart && entry.state !== 'resident' && hasCustomOnUpload(geo)) drainEntry(entry);
+          enqueueMs += now() - tE;
           enqueuedThisFrame++;
         } else {
+          deferredDrawsPending++;
           continue;
         }
       } else if (!registeredBuildingGeos.has(geo) && (obj.userData?.entries || obj.userData?.feature?.id != null)) {
@@ -1228,11 +1275,12 @@ export async function createEngine({adapter, device, canvas, context, format, pa
         }
       }
       if (!entry || entry.state !== 'resident') {
+        if (entry) deferredDrawsPending++;
         if (coldStart) fastDraws.push(obj);
         continue;
       }
 
-      if (obj.isInstancedMesh && obj.count > 16 && !isDynamicObject(obj)) {
+      if (obj.isInstancedMesh && obj.count > 0 && !isDynamicObject(obj)) {
         const cached = getCachedInstanced(obj, entry, threeCamera, facade);
         if (!cached) { fastDraws.push(obj); continue; }
         if (cached.recordCount > 0) cachedInstList.push(cached);
@@ -1275,9 +1323,9 @@ export async function createEngine({adapter, device, canvas, context, format, pa
 
     let instArenaRecs = 0;
     for (let c = 0; c < cachedInstList.length; c++) instArenaRecs += cachedInstList[c].recordCount;
-    const tailRecs = staticRecs + fast.recordCount;
-    const totalRecs = instArenaRecs + tailRecs;
-    const totalInsts = staticInstNext + staticInsts + fast.instanceCount;
+    const tailRecs = fast.recordCount;
+    const totalRecs = instArenaRecs + staticRecs + tailRecs;
+    const totalInsts = staticInstNext + fast.instanceCount;
     mergeRecBuf = ensureBuf(mergeRecBuf, Math.max(1, totalRecs) * DRAW_RECORD_BYTES);
     mergeInstBuf = ensureBuf(mergeInstBuf, Math.max(1, totalInsts) * INSTANCE_BYTES);
     mergeOrigins = ensureOrig(mergeOrigins, Math.max(1, tailRecs) * 3);
@@ -1305,36 +1353,15 @@ export async function createEngine({adapter, device, canvas, context, format, pa
         recU8.set(c.records.subarray(s0 * DRAW_RECORD_BYTES, s1 * DRAW_RECORD_BYTES), at * DRAW_RECORD_BYTES);
         for (let r = s0; r < s1; r++) mergedDrawsScratch[at++] = c.draws[r];
       }
-      // 2. Cached static non-instanced meshes (word-copy, ZERO TypedArray/subarray allocations!).
+      // 2. Cached static non-instanced meshes (already patched with permanent static arena indices — zero per-frame instance upload!).
       const sList = cachedStaticByBin[b];
       for (let ci = 0; ci < sList.length; ci++) {
         const c = sList[ci];
         const s0 = c.binStart[b], s1 = c.binStart[b + 1];
-        const cRec = c.recU32, cInst = c.instU32, cOrig = c.origins;
+        const cRec = c.recU32;
         for (let r = s0; r < s1; r++) {
           const srcR = r * 16, dstR = at * 16;
           for (let w = 0; w < 16; w++) recU32[dstR + w] = cRec[srcR + w];
-          const localFirst = cRec[srcR + 8];
-          const localCount = cRec[srcR + 9];
-          const origIdx = staticOrigNext + tailOrigAt;
-          recU32[dstR + 4] = origIdx;
-          recU32[dstR + 14] = origIdx;
-          mergeOrigins[tailOrigAt * 3] = cOrig[r * 3];
-          mergeOrigins[tailOrigAt * 3 + 1] = cOrig[r * 3 + 1];
-          mergeOrigins[tailOrigAt * 3 + 2] = cOrig[r * 3 + 2];
-          mergedFastDrawsScratch[tailOrigAt] = c.draws[r];
-          tailOrigAt++;
-          if (localFirst === NO_INST) {
-            recU32[dstR + 8] = NO_INST;
-          } else {
-            recU32[dstR + 8] = tailInstAt;
-            for (let k = 0; k < localCount; k++) {
-              const sI = (localFirst + k) * 16, dI = (tailInstAt + k) * 16;
-              for (let w = 0; w < 16; w++) instU32[dI + w] = cInst[sI + w];
-              instU32[dI + 12] = origIdx;
-            }
-            tailInstAt += localCount;
-          }
           mergedDrawsScratch[at++] = c.draws[r];
         }
       }
@@ -1452,6 +1479,12 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     return grown;
   }
 
+  let lastRecShadow = new Uint32Array(0);
+  let lastRecShadowWords = 0;
+  let lastDynInstShadow = new Uint32Array(0);
+  let lastDynInstBase = -1;
+  let lastDynInstWords = 0;
+
   function uploadSyncedBuffers(synced, cam) {
     if (synced?.transit) scene.transit = synced.transit;
     const n = synced.recordCount;
@@ -1467,12 +1500,45 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     const origGrown = uploadOrigins(synced, cam);
     if (!gpu.ownerBits) ensureOwnerBuf(packOwnerBits());
 
-    device.queue.writeBuffer(gpu.records, 0, synced.records, 0, recBytes);
+    // Exact dirty-range upload for gpu.records: avoids resending 12-65 KB/frame when 1-2 records change or append.
+    const words = n * 16;
+    const srcU32 = new Uint32Array(synced.records, 0, words);
+    if (recGrown || lastRecShadowWords === 0) {
+      if (lastRecShadow.length < words) lastRecShadow = new Uint32Array(Math.max(words, 1024));
+      lastRecShadow.set(srcU32);
+      lastRecShadowWords = words;
+      device.queue.writeBuffer(gpu.records, 0, synced.records, 0, recBytes);
+    } else {
+      if (lastRecShadow.length < words) {
+        const grown = new Uint32Array(Math.max(words, lastRecShadow.length * 2));
+        grown.set(lastRecShadow.subarray(0, lastRecShadowWords));
+        lastRecShadow = grown;
+      }
+      const common = Math.min(words, lastRecShadowWords);
+      let firstW = words, lastW = -1;
+      for (let i = 0; i < common; i++) {
+        if (srcU32[i] !== lastRecShadow[i]) {
+          if (firstW === words) firstW = i;
+          lastW = i;
+        }
+      }
+      if (words > lastRecShadowWords) {
+        if (firstW === words) firstW = lastRecShadowWords;
+        lastW = words - 1;
+      }
+      lastRecShadowWords = words;
+      if (firstW <= lastW) {
+        for (let i = firstW; i <= lastW; i++) lastRecShadow[i] = srcU32[i];
+        device.queue.writeBuffer(gpu.records, firstW * 4, synced.records, firstW * 4, (lastW - firstW + 1) * 4);
+      }
+    }
     if (synced.instanceCount > 0) {
       const staticCnt = synced.staticInstCount ?? 0;
       if (instGrown || staticCnt === 0) {
         device.queue.writeBuffer(gpu.instances, 0, synced.instances, 0, synced.instanceCount * INSTANCE_BYTES);
         staticDirtyUploads.length = 0;
+        lastDynInstWords = 0;
+        lastDynInstBase = -1;
       } else {
         for (let i = 0; i < staticDirtyUploads.length; i++) {
           const u = staticDirtyUploads[i];
@@ -1480,8 +1546,43 @@ export async function createEngine({adapter, device, canvas, context, format, pa
         }
         staticDirtyUploads.length = 0;
         if (synced.instanceCount > staticCnt) {
+          const dynCount = synced.instanceCount - staticCnt;
+          const dynWords = dynCount * 16;
           const byteOff = staticCnt * INSTANCE_BYTES;
-          device.queue.writeBuffer(gpu.instances, byteOff, synced.instances, byteOff, (synced.instanceCount - staticCnt) * INSTANCE_BYTES);
+          const dynU32 = new Uint32Array(synced.instances, byteOff, dynWords);
+          if (staticCnt !== lastDynInstBase || lastDynInstWords === 0) {
+            if (lastDynInstShadow.length < dynWords) lastDynInstShadow = new Uint32Array(Math.max(dynWords, 1024));
+            lastDynInstShadow.set(dynU32);
+            lastDynInstBase = staticCnt;
+            lastDynInstWords = dynWords;
+            device.queue.writeBuffer(gpu.instances, byteOff, synced.instances, byteOff, dynCount * INSTANCE_BYTES);
+          } else {
+            if (lastDynInstShadow.length < dynWords) {
+              const grown = new Uint32Array(Math.max(dynWords, lastDynInstShadow.length * 2));
+              grown.set(lastDynInstShadow.subarray(0, lastDynInstWords));
+              lastDynInstShadow = grown;
+            }
+            const common = Math.min(dynWords, lastDynInstWords);
+            let firstW = dynWords, lastW = -1;
+            for (let i = 0; i < common; i++) {
+              if (dynU32[i] !== lastDynInstShadow[i]) {
+                if (firstW === dynWords) firstW = i;
+                lastW = i;
+              }
+            }
+            if (dynWords > lastDynInstWords) {
+              if (firstW === dynWords) firstW = lastDynInstWords;
+              lastW = dynWords - 1;
+            }
+            lastDynInstWords = dynWords;
+            if (firstW <= lastW) {
+              for (let i = firstW; i <= lastW; i++) lastDynInstShadow[i] = dynU32[i];
+              const subOff = byteOff + firstW * 4;
+              device.queue.writeBuffer(gpu.instances, subOff, synced.instances, subOff, (lastW - firstW + 1) * 4);
+            }
+          }
+        } else {
+          lastDynInstWords = 0;
         }
       }
     }
@@ -1524,6 +1625,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   const ctx = {device, adapter, contract, targets, pools, profiler, scene, shaders, format};
   const graph = await createFrameGraph({ctx, passes, format, now});
   crownsPassRef = graph.passes.find((p) => p.name === 'crowns') ?? null;
+  const waterPassRef = graph.passes.find((p) => p.name === 'water') ?? null;
 
   // Non-blocking startup fetches of optional material/render-asset/ground packs + base terrain heightfield.
   let renderAssetsReady = Promise.resolve(false);
@@ -1564,6 +1666,9 @@ export async function createEngine({adapter, device, canvas, context, format, pa
 
   graph.resize(canvas.width, canvas.height);
   let frameIndex = 0;
+  let initialWarmupDone = false;
+  let firstFrameMs = null;
+  globalThis.__vtLivePacing = false;
   let exposure = 1;
   const aaOff = aaOffFrom(globalThis.location?.search ?? '');   // ?aa=off: no sub-pixel jitter (post.js drops history)
   let last = null;   // last three camera rendered, for settle frames
@@ -1582,7 +1687,9 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   }
 
   function draw(threeCamera, {synced = null, isSettle = false} = {}) {
-    profiler.frame(now());
+    const frameStartMs = now();
+    if (firstFrameMs === null) firstFrameMs = frameStartMs;
+    profiler.frame(frameStartMs);
     const cam = camera.update({...viewFromThree(threeCamera, targets.width, targets.height), jitter: !aaOff});
     const t = now() / 1000;
     const search = win?.location?.search ?? globalThis.location?.search ?? '';
@@ -1608,9 +1715,15 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     device.queue.writeBuffer(uniforms, 0, frameData);
 
     const tPools0 = now();
-    // Cap live-frame geometry writeBuffer volume to 512 KiB / 0.35 ms so streaming stays smooth under 5090/laptop budgets.
+    // Fast drain during initial scene load or settle frames (2 MiB / 2.0 ms) so warmup finishes in ~2-3s;
+    // once live motion starts (initialWarmupDone && !isSettle), cap writeBuffer to 32 KiB / 0.35 ms.
+    const fastDrain = isSettle || !initialWarmupDone;
     const firstUp = frameIndex > 0
-      ? pools.geometry.update({camera: cam.position, uploadBytes: 524288, uploadMs: 0.35})
+      ? pools.geometry.update({
+        camera: cam.position,
+        uploadBytes: fastDrain ? 2097152 : 32768,
+        uploadMs: fastDrain ? 2.0 : 0.35,
+      })
       : pools.geometry.update({camera: cam.position});
     if (synced) {
       // Cold-start frame only: if zero records were resident yet and uploads just finished, sync once to pick them up.
@@ -1637,18 +1750,24 @@ export async function createEngine({adapter, device, canvas, context, format, pa
 
     const tP2 = now();
     pools.lights.update(cam);
-    // Pace GPU streaming pools across frames on live frames so ortho/near-ground/crowns/roofs never stack
-    // onto the same frame's WebGPU IPC ring as geometry uploads.
-    const skipAuxUploads = frameIndex > 0 && firstUp.bytes > 0;
+    // Pace GPU streaming pools across frames on live frames so geometry, ground and renderAssets never
+    // stack onto the same frame's DawnWire IPC ring after warmup.
+    const skipAuxUploads = frameIndex > 0 && !fastDrain && firstUp.bytes > 0;
     const prevGroundUp = pools.ground.stats?.uploadSteps ?? pools.ground.stats?.uploads ?? 0;
     pools.ground.update(cam, skipAuxUploads ? {skipUploads: true} : undefined);
     const groundUploaded = (pools.ground.stats?.uploadSteps ?? pools.ground.stats?.uploads ?? 0) !== prevGroundUp;
-    pools.renderAssets.update?.(cam, (skipAuxUploads || (frameIndex > 0 && groundUploaded)) ? {skipUploads: true} : undefined);
+    const prevRaPending = pools.renderAssets.pendingUploads?.() ?? 0;
+    const skipRa = skipAuxUploads || (frameIndex > 0 && !fastDrain && groundUploaded);
+    pools.renderAssets.update?.(cam, skipRa ? {skipUploads: true} : undefined);
+    const raUploaded = !skipRa && prevRaPending > 0;
     profiler.recordCpu('engine:pools', (now() - tP2) + firstUp.ms);
 
+    const curFrame = frameIndex++;
     const frame = {
-      index: frameIndex++, time: t, width: targets.width, height: targets.height, camera: cam, uniforms,
+      index: curFrame, time: t, width: targets.width, height: targets.height, camera: cam, uniforms,
       output: context.getCurrentTexture().createView(), format, targets, scene, historyReset: cam.historyReset,
+      warmup: !initialWarmupDone,
+      skipAuxUploads: skipAuxUploads || (curFrame > 0 && !fastDrain && (groundUploaded || raUploaded)),
       stats: {calls: 0, triangles: 0},
     };
     const stats = graph.run(frame);
@@ -1656,12 +1775,29 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     scene.shadowRefresh.clear();
     profiler.setCounter('passes', graph.order.length);
     profiler.setCounter('scene.records', scene.drawBuffers?.recordCount ?? 0);
-    profiler.setCounter('geometry.queued', pools.geometry.stats().queued);
+    const geoQueued = pools.geometry.stats().queued;
+    profiler.setCounter('geometry.queued', geoQueued);
+    const uploadBacklog = geoQueued + deferredDrawsPending
+      + (pools.ground.pendingUploads?.() ?? 0)
+      + (pools.renderAssets.pendingUploads?.() ?? 0)
+      + (waterPassRef?.pendingUploads?.() ?? 0);
+    if (!initialWarmupDone && (scene.drawBuffers?.recordCount ?? 0) > 0 && ((curFrame > 90 && uploadBacklog === 0) || (frameStartMs - firstFrameMs) >= 6000)) {
+      initialWarmupDone = true;
+      globalThis.__vtLivePacing = true;
+    }
+    profiler.setCounter('uploadBacklog', uploadBacklog);
     return stats;
   }
 
   return {
     graph, camera, targets, pools, profiler, shaders, scene, renderAssetsReady,
+
+    hasPendingWork() {
+      return pools.geometry.stats().queued > 0
+        || deferredDrawsPending > 0
+        || Boolean(pools.ground.hasPending?.())
+        || Boolean(pools.renderAssets.hasPending?.());
+    },
 
     frame(threeScene, threeCamera, {draws = [], lights = [], facade} = {}) {
       Object.assign(scene, {three: threeScene, camera: threeCamera, draws, lights, sun: sunFrom(lights), facade: facade ?? null});
@@ -1674,9 +1810,15 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       return draw(threeCamera, {synced});
     },
 
-    /** Settle frame: same scene, next jitter sample, so TAA history converges while the game is idle. */
+    /** Settle frame: same scene, next jitter sample, and drains deferred streaming uploads while idle. */
     present() {
-      if (last) draw(last, {isSettle: true});
+      if (!last) return;
+      if (deferredDrawsPending > 0 && scene.three && scene.draws?.length) {
+        const synced = syncDraws(scene.three, last, scene.draws, scene.facade, {idle: true});
+        draw(last, {synced, isSettle: true});
+        return;
+      }
+      draw(last, {isSettle: true});
     },
 
     /** Geometry conversion runs before Tyaicoon's onUploadCallback frees the CPU arrays. */
@@ -1703,6 +1845,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     },
 
     dispose() {
+      globalThis.__vtLivePacing = false;
       sceneSync.dispose?.();
       graph.dispose();
       targets.dispose();

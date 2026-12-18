@@ -398,9 +398,10 @@ async function build(ctx) {
 
     encodeLate(encoder, frame) {
       if (!active) return;
+      const wantReadback = ((frame?.index ?? 0) & 15) === 0;
       if (!frame.wrote?.has('depth')) {
         hizValid = false;
-        queueReadback(encoder);
+        if (wantReadback) queueReadback(encoder);
         return;
       }
       const groups = buildHizGroups();
@@ -415,7 +416,7 @@ async function build(ctx) {
       // Phase 1 only makes candidates when it tested against the old pyramid.
       if (useHiz) dispatch(encoder, 'vt:cull:late', pipelines.late, Math.ceil(count / WORKGROUP));
       hizValid = true;
-      queueReadback(encoder);
+      if (wantReadback) queueReadback(encoder);
     },
 
     dispose() {

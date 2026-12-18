@@ -190,55 +190,137 @@ export function pixelRect([u0, v0, u1, v1], w, h, margin = 0) {
 }
 
 // World box of a three mesh: [minX, minY, minZ, maxX, maxY, maxZ] from its geometry box and matrixWorld.
+// Cached per static object (zero per-frame allocations across 100+ river/pond meshes).
+const worldBoxCache = new WeakMap();
+const IDENTITY_M4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 function worldBox(object) {
   const g = object.geometry;
   if (!g.boundingBox) g.computeBoundingBox?.();
   const b = g.boundingBox;
   if (!b) return null;
-  const e = object.matrixWorld?.elements ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-  const out = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < 8; i++) {
-    const x = i & 1 ? b.max.x : b.min.x, y = i & 2 ? b.max.y : b.min.y, z = i & 4 ? b.max.z : b.min.z;
-    const p = [e[0] * x + e[4] * y + e[8] * z + e[12], e[1] * x + e[5] * y + e[9] * z + e[13], e[2] * x + e[6] * y + e[10] * z + e[14]];
-    for (let k = 0; k < 3; k++) { out[k] = Math.min(out[k], p[k]); out[k + 3] = Math.max(out[k + 3], p[k]); }
+  const e = object.matrixWorld?.elements ?? IDENTITY_M4;
+  const hit = worldBoxCache.get(object);
+  if (hit && hit.g === g && hit.e0 === e[0] && hit.e5 === e[5] && hit.e10 === e[10]
+      && hit.e12 === e[12] && hit.e13 === e[13] && hit.e14 === e[14]) {
+    return hit.box;
   }
-  return out;
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  const minX = b.min.x, minY = b.min.y, minZ = b.min.z, maxX = b.max.x, maxY = b.max.y, maxZ = b.max.z;
+  for (let i = 0; i < 8; i++) {
+    const x = i & 1 ? maxX : minX, y = i & 2 ? maxY : minY, z = i & 4 ? maxZ : minZ;
+    const px = e[0] * x + e[4] * y + e[8] * z + e[12];
+    const py = e[1] * x + e[5] * y + e[9] * z + e[13];
+    const pz = e[2] * x + e[6] * y + e[10] * z + e[14];
+    if (px < x0) x0 = px; if (px > x1) x1 = px;
+    if (py < y0) y0 = py; if (py > y1) y1 = py;
+    if (pz < z0) z0 = pz; if (pz > z1) z1 = pz;
+  }
+  const box = [x0, y0, z0, x1, y1, z1];
+  worldBoxCache.set(object, {g, e0: e[0], e5: e[5], e10: e[10], e12: e[12], e13: e[13], e14: e[14], box});
+  return box;
 }
 
+const _corners = Array.from({length: 8}, () => [0, 0, 0]);
+const _clipX = new Float64Array(8), _clipY = new Float64Array(8), _clipW = new Float64Array(8);
+function fastScreenBox8(wb, camPos, m, out) {
+  const px = camPos[0], py = camPos[1], pz = camPos[2];
+  const x0 = wb[0] - px, y0 = wb[1] - py, z0 = wb[2] - pz;
+  const x1 = wb[3] - px, y1 = wb[4] - py, z1 = wb[5] - pz;
+  const eps = 1e-4;
+  let allL = true, allR = true, allB = true, allT = true, allBehind = true, anyBehind = false;
+  for (let i = 0; i < 8; i++) {
+    const x = (i & 1) ? x1 : x0, y = (i & 2) ? y1 : y0, z = (i & 4) ? z1 : z0;
+    const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+    const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+    const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+    _clipX[i] = cx; _clipY[i] = cy; _clipW[i] = cw;
+    if (cx >= -cw) allL = false;
+    if (cx <= cw) allR = false;
+    if (cy >= -cw) allB = false;
+    if (cy <= cw) allT = false;
+    if (cw > eps) allBehind = false; else anyBehind = true;
+  }
+  if (allL || allR || allB || allT || allBehind) return false;
+  let u0 = Infinity, v0 = Infinity, u1 = -Infinity, v1 = -Infinity;
+  if (!anyBehind) {
+    for (let i = 0; i < 8; i++) {
+      const iw = 1 / _clipW[i];
+      const u = _clipX[i] * iw * 0.5 + 0.5, v = 0.5 - _clipY[i] * iw * 0.5;
+      if (u < u0) u0 = u; if (u > u1) u1 = u;
+      if (v < v0) v0 = v; if (v > v1) v1 = v;
+    }
+  } else {
+    let count = 0;
+    for (let i = 0; i < 8; i++) {
+      if (_clipW[i] > eps) {
+        const iw = 1 / _clipW[i];
+        const u = _clipX[i] * iw * 0.5 + 0.5, v = 0.5 - _clipY[i] * iw * 0.5;
+        if (u < u0) u0 = u; if (u > u1) u1 = u;
+        if (v < v0) v0 = v; if (v > v1) v1 = v;
+        count++;
+      }
+      for (let b = 1; b <= 4; b <<= 1) {
+        if (i & b) continue;
+        const j = i | b;
+        const wa = _clipW[i], wb2 = _clipW[j];
+        if ((wa > eps) !== (wb2 > eps)) {
+          const t = (eps - wa) / (wb2 - wa);
+          const u = ((_clipX[i] + t * (_clipX[j] - _clipX[i])) / eps) * 0.5 + 0.5;
+          const v = 0.5 - ((_clipY[i] + t * (_clipY[j] - _clipY[i])) / eps) * 0.5;
+          if (u < u0) u0 = u; if (u > u1) u1 = u;
+          if (v < v0) v0 = v; if (v > v1) v1 = v;
+          count++;
+        }
+      }
+    }
+    if (!count) return false;
+  }
+  const bu0 = u0 < 0 ? 0 : u0, bv0 = v0 < 0 ? 0 : v0, bu1 = u1 > 1 ? 1 : u1, bv1 = v1 > 1 ? 1 : v1;
+  if (!(bu0 < bu1 && bv0 < bv1)) return false;
+  out[0] = bu0; out[1] = bv0; out[2] = bu1; out[3] = bv1;
+  return true;
+}
+
+const _sbTmp = [0, 0, 0, 0];
 /**
  * Visible water of a frame: [{object, box, y, weight, flow}] for the water draws with geometry, plus the
  * screen box of all of them. cam: camera.update() state.
  */
 export function visibleWater(draws, cam) {
   const list = [];
-  let box = null;
-  for (const object of draws ?? []) {
-    if (!isWaterDraw(object) || !object.geometry?.attributes?.position) continue;
-    const wb = worldBox(object);
-    if (!wb) continue;
-    const c = [0, 1, 2].map((k) => (wb[k] + wb[k + 3]) / 2 - cam.position[k]);
-    const radius = Math.hypot(wb[3] - wb[0], wb[4] - wb[1], wb[5] - wb[2]) / 2;
-    const corners = [];
-    for (let i = 0; i < 8; i++) {
-      corners.push([0, 1, 2].map((k) => ((i >> k) & 1 ? wb[k + 3] : wb[k]) - cam.position[k]));
+  let hasBox = false, bx0 = 1, by0 = 1, bx1 = 0, by1 = 0;
+  const px = cam.position[0], py = cam.position[1], pz = cam.position[2];
+  const vp = cam.viewProjNoJitter;
+  if (draws) {
+    for (let i = 0, len = draws.length; i < len; i++) {
+      const object = draws[i];
+      if (!isWaterDraw(object) || !object.geometry?.attributes?.position) continue;
+      const wb = worldBox(object);
+      if (!wb) continue;
+      if (!fastScreenBox8(wb, cam.position, vp, _sbTmp)) continue;
+      if (!hasBox) { bx0 = _sbTmp[0]; by0 = _sbTmp[1]; bx1 = _sbTmp[2]; by1 = _sbTmp[3]; hasBox = true; }
+      else {
+        if (_sbTmp[0] < bx0) bx0 = _sbTmp[0]; if (_sbTmp[1] < by0) by0 = _sbTmp[1];
+        if (_sbTmp[2] > bx1) bx1 = _sbTmp[2]; if (_sbTmp[3] > by1) by1 = _sbTmp[3];
+      }
+      const dx = wb[3] - wb[0], dy = wb[4] - wb[1], dz = wb[5] - wb[2];
+      const cx = (wb[0] + wb[3]) * 0.5 - px, cy = (wb[1] + wb[4]) * 0.5 - py, cz = (wb[2] + wb[5]) * 0.5 - pz;
+      const radius = Math.hypot(dx, dy, dz) * 0.5;
+      const speed = Math.min(dx, dz) < 60 ? 0.9 : 0.6;
+      list.push({object, box: wb, y: (wb[1] + wb[4]) * 0.5, weight: drawWeight(Math.hypot(cx, cy, cz), radius),
+        flow: dx >= dz ? [-1, 0, speed] : [0, 1, speed]});
     }
-    const sb = screenBox(corners, cam.viewProjNoJitter);
-    if (!sb) continue;
-    box = box ? [Math.min(box[0], sb[0]), Math.min(box[1], sb[1]), Math.max(box[2], sb[2]), Math.max(box[3], sb[3])] : sb;
-    // Flow along the long side of the box. The Vilnele (narrow) runs faster than the Neris.
-    const dx = wb[3] - wb[0], dz = wb[5] - wb[2];
-    const speed = Math.min(dx, dz) < 60 ? 0.9 : 0.6;
-    list.push({object, box: wb, y: (wb[1] + wb[4]) / 2, weight: drawWeight(Math.hypot(...c), radius),
-      flow: dx >= dz ? [-1, 0, speed] : [0, 1, speed]});
   }
-  return {list, box};
+  return {list, box: hasBox ? [bx0, by0, bx1, by1] : null};
 }
 
 /** Per-draw record (water.wgsl struct WaterDraw, 64 B): model 3x3 columns, flow, camera-relative origin. */
 export function packDraw(object, flow, cameraPos, out, offset) {
-  const e = object.matrixWorld?.elements ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-  out.set([e[0], e[1], e[2], flow[0], e[4], e[5], e[6], flow[1], e[8], e[9], e[10], flow[2],
-    e[12] - cameraPos[0], e[13] - cameraPos[1], e[14] - cameraPos[2], 0], offset);
+  const e = object.matrixWorld?.elements ?? IDENTITY_M4;
+  out[offset] = e[0]; out[offset + 1] = e[1]; out[offset + 2] = e[2]; out[offset + 3] = flow[0];
+  out[offset + 4] = e[4]; out[offset + 5] = e[5]; out[offset + 6] = e[6]; out[offset + 7] = flow[1];
+  out[offset + 8] = e[8]; out[offset + 9] = e[9]; out[offset + 10] = e[10]; out[offset + 11] = flow[2];
+  out[offset + 12] = e[12] - cameraPos[0]; out[offset + 13] = e[13] - cameraPos[1]; out[offset + 14] = e[14] - cameraPos[2]; out[offset + 15] = 0;
   return out;
 }
 
@@ -334,6 +416,9 @@ async function build(ctx) {
   }
 
   // Water geometry uploads, once per geometry (and again when its position or index version changes).
+  // After initial warmup, large river meshes (> 32 KiB) upload in 32 KiB slices per frame so a 745 KiB
+  // tile never blocks DawnWire's GetCommandSpace for 90+ ms.
+  const WATER_CHUNK_BYTES = 32 * 1024;
   const meshes = new Map();
   let meshBytes = 0;
   function dropMesh(geometry) {
@@ -343,11 +428,41 @@ async function build(ctx) {
     meshBytes -= m.bytes; untrack(VRAM.meshes, m.bytes);
     meshes.delete(geometry);
   }
-  function meshOf(geometry) {
+  function pumpWaterMesh(m, budget) {
+    let rem = budget;
+    if (m.positions && m.vOff < m.positions.byteLength && rem > 0) {
+      const n = Math.min(rem, m.positions.byteLength - m.vOff);
+      const aligned = (n & ~3) || Math.min(4, m.positions.byteLength - m.vOff);
+      device.queue.writeBuffer(m.vertex, m.vOff, m.positions.buffer, m.positions.byteOffset + m.vOff, aligned);
+      m.vOff += aligned;
+      rem -= aligned;
+    }
+    if (m.index && m.indices && m.iOff < m.indices.byteLength && rem > 0) {
+      const n = Math.min(rem, m.indices.byteLength - m.iOff);
+      const aligned = (n & ~3) || Math.min(4, m.indices.byteLength - m.iOff);
+      device.queue.writeBuffer(m.index, m.iOff, m.indices.buffer, m.indices.byteOffset + m.iOff, aligned);
+      m.iOff += aligned;
+    }
+    if ((!m.positions || m.vOff >= m.positions.byteLength) && (!m.index || !m.indices || m.iOff >= m.indices.byteLength)) {
+      m.ready = true;
+      m.positions = null;
+      m.indices = null;
+    }
+  }
+  const WATER_LIVE_CHUNK_BYTES = 16 * 1024;
+  function meshOf(geometry, immediate = true, allowUpload = true, budget = null) {
     const pos = geometry.attributes.position, index = geometry.index;
     const have = meshes.get(geometry);
-    if (have && have.posVersion === pos.version && have.indexVersion === (index?.version ?? -1)) return have;
-    if (!pos.array || (index && !index.array)) return have ?? null;   // arrays freed after the first upload
+    if (have && have.posVersion === pos.version && have.indexVersion === (index?.version ?? -1)) {
+      if (!have.ready && (immediate || (allowUpload && (!budget || budget.rem > 0)))) {
+        const cap = immediate ? Infinity : (budget ? budget.rem : WATER_LIVE_CHUNK_BYTES);
+        const before = have.vOff + have.iOff;
+        pumpWaterMesh(have, cap);
+        if (budget && !immediate) budget.rem = Math.max(0, budget.rem - ((have.vOff + have.iOff) - before));
+      }
+      return have.ready ? have : null;
+    }
+    if (!pos.array || (index && !index.array)) return have?.ready ? have : null;   // arrays freed after the first upload
     const n = pos.count;
     let positions = pos.array;
     if (!(positions instanceof Float32Array) || pos.itemSize !== 3 || pos.isInterleavedBufferAttribute || positions.length !== n * 3) {
@@ -366,20 +481,31 @@ async function build(ctx) {
       }
     }
     if (have) dropMesh(geometry);
-    const vertex = device.createBuffer({label: 'vt:water:vertices', size: positions.byteLength, usage: BUFFER.VERTEX | BUFFER.COPY_DST});
-    device.queue.writeBuffer(vertex, 0, positions);
-    const ib = indices && device.createBuffer({label: 'vt:water:indices', size: indices.byteLength, usage: BUFFER.INDEX | BUFFER.COPY_DST});
-    if (ib) device.queue.writeBuffer(ib, 0, indices);
     const bytes = positions.byteLength + (indices?.byteLength ?? 0);
+    const vertex = device.createBuffer({label: 'vt:water:vertices', size: positions.byteLength, usage: BUFFER.VERTEX | BUFFER.COPY_DST});
+    const ib = indices && device.createBuffer({label: 'vt:water:indices', size: indices.byteLength, usage: BUFFER.INDEX | BUFFER.COPY_DST});
     meshBytes += bytes; track(VRAM.meshes, bytes);
+    const liveCap = budget ? budget.rem : WATER_LIVE_CHUNK_BYTES;
+    const syncNow = immediate || (allowUpload && bytes <= liveCap);
+    if (syncNow) {
+      device.queue.writeBuffer(vertex, 0, positions);
+      if (ib) device.queue.writeBuffer(ib, 0, indices);
+      if (budget && !immediate) budget.rem = Math.max(0, budget.rem - bytes);
+    }
     const m = {vertex, index: ib, indexFormat, count: index ? index.count : n, bytes,
-      posVersion: pos.version, indexVersion: index?.version ?? -1};
+      posVersion: pos.version, indexVersion: index?.version ?? -1,
+      ready: syncNow, positions: syncNow ? null : positions, indices: syncNow ? null : indices, vOff: 0, iOff: 0};
+    if (!syncNow && allowUpload && liveCap > 0) {
+      const before = m.vOff + m.iOff;
+      pumpWaterMesh(m, liveCap);
+      if (budget) budget.rem = Math.max(0, budget.rem - ((m.vOff + m.iOff) - before));
+    }
     if (!have) geometry.addEventListener?.('dispose', function onDispose() {
       geometry.removeEventListener?.('dispose', onDispose);
       dropMesh(geometry);
     });
     meshes.set(geometry, m);
-    return m;
+    return m.ready ? m : null;
   }
 
   // Per-draw records, grown by doubling.
@@ -420,12 +546,19 @@ async function build(ctx) {
   const sourceCache = {};
   let planeY = null;           // last dominant plane (world y), for hysteresis
   let plan = null;             // this frame's work, or null: nothing to draw
+  let cachedMirror = null, cachedRect = null, cachedPlaneY = null, mirrorFrame = -10;
+  let lastGen = -1;
 
   const pass = {
     name: 'water',
     budgetMs: {laptop: 1.55, rtx5090: 0.60},
     resize(w, h) { if (!tex || tex.w !== w || tex.h !== h) allocate(w, h); },
 
+    pendingUploads() {
+      let n = 0;
+      for (const m of meshes.values()) if (!m.ready) n++;
+      return n;
+    },
     prepare(frame) {
       plan = null;
       const cam = frame.camera;
@@ -443,9 +576,12 @@ async function build(ctx) {
       const rect = [m(box[0]) - SCREEN_MARGIN, m(box[1]) - SCREEN_MARGIN, m(box[2]) + SCREEN_MARGIN, m(box[3]) + SCREEN_MARGIN]
         .map((v) => Math.min(Math.max(v, 0), 1));
 
+      const immediate = (frame.index ?? 0) === 0 || Boolean(frame.warmup);
+      const allowUpload = !frame.skipAuxUploads;
+      const budget = immediate ? null : {rem: WATER_LIVE_CHUNK_BYTES};
       const meshesNow = [];
       for (const d of list) {
-        const mesh = meshOf(d.object.geometry);
+        const mesh = meshOf(d.object.geometry, immediate, allowUpload, budget);
         if (mesh) meshesNow.push({mesh, d});
       }
       if (!meshesNow.length) return;
@@ -462,18 +598,41 @@ async function build(ctx) {
 
     encode(encoder, frame) {
       const sky = pools?.sky;
-      if (!plan || !sky || !frame.uniforms) return;
+      if (!plan || !sky || !frame.uniforms) { cachedMirror = null; return; }
       const shadows = frame.shadows?.view ? frame.shadows : fallbacks().shadows;
       const clusterBuffers = pools?.lights?.clusterBuffers;
       const lights = clusterBuffers?.lights ? clusterBuffers : fallbacks().lights;
       const key = [frame.uniforms, sky.skyView, sky.transmittance, sky.aerial, sky.sampler, shadows.view, shadows.uniforms,
         lights.lights, lights.cells, lights.indices, drawBuffer, generation];
       if (!sameKey(key, bindKey)) { bind = buildGroups(frame, sky, shadows, lights); bindKey = key; }
+
+      // Refresh the planar mirror every 3rd frame (75-85 Hz at 225-260 FPS; always on frame 0 / cut / resize / plane jump).
+      // On skipped frames, WaterParams keeps the cached mirrorViewProj & rect so reflections stay world-locked.
+      const fi = frame.index ?? 0;
+      const needMirror = Boolean(plan.mirror) && (
+        !cachedMirror || lastGen !== generation || frame.historyReset || fi === 0
+        || cachedPlaneY === null || Math.abs(plan.planeY - cachedPlaneY) > 0.5
+        || fi < mirrorFrame || (fi - mirrorFrame) >= 3
+      );
+      if (needMirror) {
+        cachedMirror = plan.mirror;
+        cachedRect = plan.rect;
+        cachedPlaneY = plan.planeY;
+        mirrorFrame = fi;
+        lastGen = generation;
+      } else if (!plan.mirror) {
+        cachedMirror = null;
+      }
+      const activeMirror = plan.mirror ? (needMirror ? plan.mirror : cachedMirror) : null;
+      const activeRect = activeMirror ? (needMirror ? plan.rect : cachedRect) : plan.rect;
+
       // Without scene depth this frame the shader treats the water as deep everywhere.
-      device.queue.writeBuffer(params, 0, packParams({...plan.params, depthValid: !!frame.wrote?.has('depth')}, paramData));
+      device.queue.writeBuffer(params, 0, packParams({
+        ...plan.params, mirror: activeMirror, rect: activeRect, depthValid: !!frame.wrote?.has('depth'),
+      }, paramData));
 
       // 1. Mirror: sky, then every pass with a reflection hook, inside the cropped rect.
-      if (plan.mirror) {
+      if (needMirror) {
         const r = pixelRect(plan.rect, tex.mw, tex.mh);
         const rp = encoder.beginRenderPass({label: 'vt:water:mirror',
           colorAttachments: [{view: tex.levels[0], clearValue: {r: 0, g: 0, b: 0, a: 0}, loadOp: 'clear', storeOp: 'store'}],

@@ -232,6 +232,7 @@ export function createLights({capacity = LIGHT_RESIDENT_CAP} = {}) {
   let distant = null;              // {positions, packed}
   let origin = null;               // float64 [x, y, z]
   let staticCount = 0, staticDirty = true;
+  let distantPacked = false, distantDirty = false, distantUploaded = false, tilesDirty = false;
   let data = new ArrayBuffer(0), f32 = new Float32Array(data), u32 = new Uint32Array(data);
   let gpu = null;                  // {device, buffer, capacity}
   let generation = 0;
@@ -260,15 +261,17 @@ export function createLights({capacity = LIGHT_RESIDENT_CAP} = {}) {
   }
 
   function rebuildStatic() {
-    let n = distant?.count ?? 0;
+    const distN = distant?.count ?? 0;
+    let n = distN;
     for (const list of tiles.values()) n += list.length;
     if (n + dynamic.size > capacity) throw new Error(`lights: ${n + dynamic.size} lights exceed the ${capacity} cap`);
     ensure(n + dynamic.size);
-    let i = 0;
-    if (distant) {
+    if (distant && !distantPacked) {
       const p = distant.positions;
-      for (let k = 0; k < distant.count; k++, i++) put(i, p[k * 3], p[k * 3 + 1], p[k * 3 + 2], distant.packed[k]);
+      for (let k = 0; k < distN; k++) put(k, p[k * 3], p[k * 3 + 1], p[k * 3 + 2], distant.packed[k]);
+      distantPacked = true;
     }
+    let i = distN;
     for (const list of tiles.values()) {
       for (const l of list) put(i++, l.position[0], l.position[1], l.position[2], packLight(l));
     }
@@ -312,6 +315,8 @@ export function createLights({capacity = LIGHT_RESIDENT_CAP} = {}) {
           intensity: LAMP_FOOT_E * DISTANT.height ** 2, range: DISTANT.range, flags: LIGHT_FLAG.SPOT});
       }
       distant = {positions, packed, count: n};
+      distantPacked = false;
+      distantDirty = true;
       staticDirty = true;
       return n;
     },
@@ -319,10 +324,12 @@ export function createLights({capacity = LIGHT_RESIDENT_CAP} = {}) {
     /** Near lamps of one loaded tile (light records, see tileLampLights). An empty list removes the tile. */
     setTileLamps(key, list) {
       if (list?.length) { anyOrigin(list); tiles.set(key, list); } else tiles.delete(key);
+      tilesDirty = true;
       staticDirty = true;
     },
     removeTile(key) {
-      staticDirty = tiles.delete(key) || staticDirty;
+      const removed = tiles.delete(key);
+      if (removed) { tilesDirty = true; staticDirty = true; }
     },
 
     registerDynamic(id, light) {
@@ -364,9 +371,27 @@ export function createLights({capacity = LIGHT_RESIDENT_CAP} = {}) {
           size: cap * LIGHT_STRIDE, usage: BUFFER_STORAGE | BUFFER_COPY_DST})};
         track('drawlists/lights', cap * LIGHT_STRIDE);
         generation++;
-        if (staticCount) device.queue.writeBuffer(gpu.buffer, 0, data, 0, staticCount * LIGHT_STRIDE);
+        distantUploaded = false;
+        if (staticCount) {
+          device.queue.writeBuffer(gpu.buffer, 0, data, 0, staticCount * LIGHT_STRIDE);
+          distantUploaded = true;
+          distantDirty = false;
+          tilesDirty = false;
+        }
       } else if (rebuilt && staticCount) {
-        device.queue.writeBuffer(gpu.buffer, 0, data, 0, staticCount * LIGHT_STRIDE);
+        if (!distantUploaded || distantDirty) {
+          device.queue.writeBuffer(gpu.buffer, 0, data, 0, staticCount * LIGHT_STRIDE);
+          distantUploaded = true;
+          distantDirty = false;
+          tilesDirty = false;
+        } else if (tilesDirty) {
+          const distN = distant?.count ?? 0;
+          const tileN = staticCount - distN;
+          if (tileN > 0) {
+            device.queue.writeBuffer(gpu.buffer, distN * LIGHT_STRIDE, data, distN * LIGHT_STRIDE, tileN * LIGHT_STRIDE);
+          }
+          tilesDirty = false;
+        }
       }
       if (dynamic.size) {
         writeDynamic();
@@ -379,6 +404,10 @@ export function createLights({capacity = LIGHT_RESIDENT_CAP} = {}) {
       dynamic.clear();
       tiles.clear();
       distant = null;
+      distantPacked = false;
+      distantDirty = false;
+      distantUploaded = false;
+      tilesDirty = false;
       if (gpu) { gpu.buffer.destroy?.(); untrack('drawlists/lights', gpu.capacity * LIGHT_STRIDE); gpu = null; }
     },
   };
