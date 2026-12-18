@@ -275,3 +275,33 @@ test('cascadeCull: points in the box pass all planes, points outside fail one, s
     assert.ok(Math.hypot(c[0] - sphere[0], c[1] - sphere[1], c[2] - sphere[2]) <= sphere[3] + 1e-6);
   }
 });
+
+test('night threshold (illuminance <= 0.005) and Sky dome below horizon encode zero shadow passes', async () => {
+  const s = createShadowSchedule();
+  assert.equal(s.update({camera: camera([0, 60, 0]), sun: {...SUN, illuminance: 0.005}, residency: 1, frameIndex: 0}).active, false);
+  assert.equal(s.update({camera: camera([0, 60, 0]), sun: {...SUN, illuminance: 0.006}, residency: 1, frameIndex: 1}).active, true);
+
+  // Even when engine.js sunFrom() falls back to the Moon (positive Y, intensity 0.2), Sky dome sunDirection.y <= 0 skips shadows.
+  const {device, pass} = await makePass();
+  const calls = [];
+  const opaque = {encodeShadow: () => calls.push('opaque')};
+  const transit = {shadowDynamic: true, encodeShadow: () => calls.push('transit')};
+  const nightThree = {
+    getObjectByName: (name) => name === 'Sky dome'
+      ? {material: {uniforms: {sunDirection: {value: {x: 0.3, y: -0.12, z: 0.9}}}}}
+      : null,
+  };
+  const frame = {
+    index: 0,
+    camera: {...camera([0, 60, 0])},
+    scene: {sun: {dir: [0.2, 0.5, 0.8], illuminance: 0.25}, three: nightThree},
+    casters: [opaque, transit],
+  };
+  pass.prepare(frame);
+  const before = device.log.length;
+  pass.encode(device.encoder, frame);
+  assert.equal(frame.shadows.active, false);
+  assert.deepEqual(device.log.slice(before).filter((e) => e.desc), []);
+  assert.deepEqual(calls, []);
+  pass.dispose();
+});

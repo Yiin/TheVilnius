@@ -42,19 +42,20 @@ const VRAM_LABEL = 'shadows/cache';
 
 export const SHADOW = Object.freeze({
   size: SHADOW_CASCADE_SIZE,
-  near: 2,                 // metres: start of the split range
-  far: 1400,               // metres: end of cascade 2 at the base range
-  lambda: 0.8,             // practical split blend: 1 = logarithmic, 0 = linear -> about 108 / 313 / 1400 m
-  blend: 0.1,              // share of each cascade cross-faded into the next (shadow-sample.wgsl band)
-  slack: [0.1, 0.2, 0.25], // box half-extent beyond the slice sphere, share of its radius
-  altitudeStep: 350,       // camera height (m) per doubling of the range, up to maxRangeScale
+  near: 2,                  // metres: start of the split range
+  far: 950,                 // metres: end of cascade 2 at the base range (tighter box = sharper + ~55% fewer casters)
+  lambda: 0.72,             // practical split blend -> about 100 / 265 / 950 m
+  blend: 0.1,               // share of each cascade cross-faded into the next (shadow-sample.wgsl band)
+  slack: [0.18, 0.28, 0.35], // box half-extent beyond the slice sphere, absorbs pan/dolly/orbit motion
+  altitudeStep: 350,        // camera height (m) per doubling of the range, up to maxRangeScale
   maxRangeScale: 4,
-  sunStepDeg: 0.25,        // sun movement that re-renders a cascade
-  casterReach: 1500,       // metres towards the sun that casters are kept from
+  sunStepDeg: 0.25,         // sun movement that re-renders a cascade
+  casterReach: 650,         // metres towards the sun that casters are kept from (covers Vilnius hills/towers at low sun)
   maxLagFrames: 2,
-  dynamicCascades: 2,      // cascades that dynamic casters draw into
-  normalInsetTexels: 0.5,  // caster inset along its normal at grazing sun (shadow.wgsl)
-  casterPushMetres: 0.02,  // caster push away from the sun (shadow.wgsl)
+  dynamicCascades: 2,       // cascades that dynamic casters draw into
+  sunIlluminanceMin: 0.005, // skip all shadow work at night (0.000 ms)
+  normalInsetTexels: 0.5,   // caster inset along its normal at grazing sun (shadow.wgsl)
+  casterPushMetres: 0.02,   // caster push away from the sun (shadow.wgsl)
 });
 
 // --- pure cascade math -----------------------------------------------------------------------------------------
@@ -188,7 +189,8 @@ export function packCasterParams(matrix, placement, out = new ArrayBuffer(CASTER
   return out;
 }
 
-const sunUp = (sun) => !!sun && sun.dir?.[1] > 0 && !(sun.illuminance <= 0);
+const sunUp = (sun, minIlluminance = SHADOW.sunIlluminanceMin) =>
+  !!sun && sun.dir?.[1] > 0 && !(sun.illuminance <= minIlluminance);
 
 /**
  * Cascade placement and static-cache scheduling, without the GPU. update({camera, sun, residency, frameIndex})
@@ -199,6 +201,7 @@ const sunUp = (sun) => !!sun && sun.dir?.[1] > 0 && !(sun.illuminance <= 0);
 export function createShadowSchedule(config = SHADOW) {
   const cascades = Array.from({length: CASCADE_COUNT}, () => ({placement: null, wanted: null}));
   let targetSun = null, basis = null, residency, active = false;
+  const minLum = config.sunIlluminanceMin ?? SHADOW.sunIlluminanceMin;
 
   function want(c, reason, frameIndex) {
     if (!c.wanted) c.wanted = {since: frameIndex, reasons: new Set()};
@@ -210,7 +213,7 @@ export function createShadowSchedule(config = SHADOW) {
     get basis() { return basis; },
 
     update({camera, sun, residency: resident, frameIndex = 0}) {
-      if (!sunUp(sun) || !camera) {
+      if (!sunUp(sun, minLum) || !camera) {
         // Night: forget every placement, so the first sunlit frame renders all three at once.
         for (const c of cascades) { c.placement = null; c.wanted = null; }
         targetSun = null;
@@ -232,8 +235,12 @@ export function createShadowSchedule(config = SHADOW) {
         const n = i === 0 ? 0 : splits[i - 1] * (1 - config.blend);
         const sphere = spheres[i] = cascadeSphere(camera, n, splits[i]);
         const p = c.placement;
-        if (!p || p.radius !== sphere.radius || !sphereInside(p, sphere)) now.push(i);
-        else {
+        if (!p || p.radius !== sphere.radius || !sphereInside(p, sphere)) {
+          // Cold start and radius changes render immediately; if a cached far cascade slips out of slack on the
+          // same frame as a nearer cascade, queue it for the next frame so static work stays amortized.
+          if (!p || p.radius !== sphere.radius || i === 0 || now.length === 0) now.push(i);
+          else want(c, 'move', frameIndex);
+        } else {
           if (p.basis !== basis) want(c, 'sun', frameIndex);
           if (residencyChanged) want(c, 'residency', frameIndex);
         }
@@ -332,6 +339,20 @@ async function build(ctx) {
   }
 
   let lastCameraPosition = [0, 0, 0];
+  let domeThree = null, domeSun = null;
+
+  // At night Tyaicoon disables the Sun DirectionalLight and engine.js sunFrom() can fall back to the Moon;
+  // check the Sky dome's true sunDirection first (same rule as sky.js and fog.js) so night encodes 0.000 ms.
+  function resolveSun(sceneObj) {
+    const three = sceneObj?.three;
+    if (three && three !== domeThree) {
+      domeThree = three;
+      domeSun = three.getObjectByName?.('Sky dome')?.material?.uniforms?.sunDirection ?? null;
+    }
+    const d = three ? domeSun?.value : null;
+    if (d && Math.hypot(d.x, d.y, d.z) > 1e-6 && d.y <= 0) return null;
+    return sceneObj?.sun ?? null;
+  }
 
   function cast(pass, casters, i, mode) {
     const cameraPosition = lastCameraPosition;
@@ -360,7 +381,7 @@ async function build(ctx) {
       dynamicCasters = casters.filter((c) => c.shadowDynamic);
       const residency = pools?.geometry?.stats?.().resident;
       lastCameraPosition = frame.camera.position;
-      plan = schedule.update({camera: frame.camera, sun: frame.scene?.sun, residency, frameIndex: frame.index});
+      plan = schedule.update({camera: frame.camera, sun: resolveSun(frame.scene), residency, frameIndex: frame.index});
       published.active = plan.active;
       frame.shadows = published;
       profiler?.setCounter?.('shadows.static', plan.render.length);

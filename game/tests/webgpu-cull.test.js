@@ -375,3 +375,22 @@ test('bundles issue one indirect draw per bin slot, cache, and re-record on resi
   pass.dispose();
   assert.equal(scene.visibility, null);
 });
+
+test('large instanced scenes enable parallel cullExpand dispatch and workgroup-shared compaction', async () => {
+  const wgsl = stripComments(await readShader('cull'));
+  assert.match(wgsl, /@compute @workgroup_size\(256\)\s*fn cullExpand\(/);
+  assert.match(wgsl, /var<workgroup> wgBinCount/);
+  assert.match(wgsl, /candidates\[cull\.counts\.x \+ id\]/);
+
+  const {encoder, pass, scene, drawBuffers} = await makePass();
+  scene.drawBuffers = {...drawBuffers, instanceCount: 50000, generation: 2};
+  pass.prepare(frameOf(0, scene));
+  const enc = encoder();
+  pass.encode(enc);
+  const d = dispatches(enc.calls);
+  assert.equal(d.length, 4, 'cullEarly + cullExpand in one compute pass');
+  assert.deepEqual(d.slice(0, 2), [['pipeline', 'cullEarly'], ['dispatch', Math.ceil(200 / 64)]]);
+  assert.equal(d[2][1], 'cullExpand');
+  assert.ok(d[3][1] >= 1 && d[3][1] <= 512);
+  pass.dispose();
+});

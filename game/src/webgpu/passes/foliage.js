@@ -221,7 +221,7 @@ export function createPass(ctx) {
 
 async function build(ctx) {
   const {device, shaders, targets, pools, scene} = ctx;
-  const include = ['common', 'sky-sample', 'shadow-sample', 'cluster-sample'];
+  const include = ['common', 'sky-sample', 'shadow-sample'];
   await shaders.load([...include, 'foliage']);
   const module = shaders.createModule(device, 'vt:foliage', shaders.compose({name: 'foliage'}, {include}));
 
@@ -257,7 +257,7 @@ async function build(ctx) {
   const params = device.createBuffer({label: 'vt:foliage:params', size: FOLIAGE_PARAMS_BYTES, usage: BUF.UNIFORM | BUF.COPY_DST});
   const paramData = new Float32Array(FOLIAGE_PARAMS_BYTES / 4);
   const sampler = device.createSampler({label: 'vt:foliage:atlas', magFilter: 'linear', minFilter: 'linear',
-    mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', maxAnisotropy: 4});
+    mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', maxAnisotropy: 1});
 
   // Baked procedural leaf masks until setTextures() hands in a real leaf atlas; one transparent texel stands in
   // for the impostor atlas.
@@ -300,7 +300,39 @@ async function build(ctx) {
   let bind = null, prebind = null, corebind = null, bindKey = null, version = 0;
   let caster = null, casterKey = null;
   let prevTime = null;
+  let crownsCovering = false;
   const sourceCache = {};
+
+  function sphereInPlanes(planes, cx, cy, cz, r) {
+    for (let k = 0; k < planes.length; k++) {
+      const p = planes[k];
+      if (p[0] * cx + p[1] * cy + p[2] * cz + p[3] < -r) return false;
+    }
+    return true;
+  }
+
+  // Avoid double-rendering Tyaicoon trees when the 6.5M Medziu_lajos crowns pass is explicitly active
+  // (scene.crownsActive) or has both resident crown chunks covering the view AND resolved terrain elevation
+  // (without terrainHeight, hillside crowns sit at y=0 and Tyaicoon trees must stay visible).
+  function checkCrownsCovering(frame) {
+    if (frame?.scene?.crownsActive || scene?.crownsActive) return true;
+    const hasTerrain = Boolean(frame?.scene?.terrainHeight ?? scene?.terrainHeight ?? pools?.ground?.terrainHeight);
+    if (!hasTerrain) return false;
+    const crownsApi = pools?.renderAssets?.crowns ?? frame?.scene?.renderAssets?.crowns ?? scene?.renderAssets?.crowns ?? null;
+    if (!crownsApi || typeof crownsApi.getResidentChunks !== 'function') return false;
+    const chunks = crownsApi.getResidentChunks();
+    if (!chunks || chunks.length === 0) return false;
+    const camPos = frame?.camera?.position;
+    if (!camPos) return chunks.some((c) => c.count > 0);
+    const cx = camPos[0], cz = camPos[2];
+    for (let k = 0; k < chunks.length; k++) {
+      const ch = chunks[k];
+      if (!(ch.count > 0)) continue;
+      const b = ch.bounds;
+      if (!b || (cx >= b[0] - 250 && cx <= b[2] + 250 && cz >= b[1] - 250 && cz <= b[3] + 250)) return true;
+    }
+    return false;
+  }
 
   // Geometry and visibility, shared by the eye view and the shadow caster.
   function sceneInputs() {
@@ -361,6 +393,7 @@ async function build(ctx) {
   const slotsOf = (i, region) => binSlots(region, BIN.FOLIAGE, i.vis.recordCount, i.vis.binStart);
 
   function draw(encoder, frame, region) {
+    if (crownsCovering) return;
     const i = live(frame);
     if (!i || slotsOf(i, region).count === 0) return;
     const bundle = (key, pipeline, groups) => i.vis.bundle({region, bin: BIN.FOLIAGE, key: `${key}:${version}`,
@@ -386,6 +419,8 @@ async function build(ctx) {
     resize() {},
 
     prepare(frame) {
+      crownsCovering = checkCrownsCovering(frame);
+      if (crownsCovering) return;
       const cam = frame.camera;
       const sources = fogSources(frame.scene ?? scene, sourceCache);
       const cameraY = cam ? cam.cameraWorldHi[1] + cam.cameraWorldLo[1] : 0;
@@ -403,7 +438,9 @@ async function build(ctx) {
     encodeLate(encoder, frame) { draw(encoder, frame, 'late'); },
 
     // Rigid caster: same geometry as the eye view, no wind (shaders/foliage.wgsl foliageShadowVs).
-    encodeShadow(rp, cascadeIdx, lightViewProj) {
+    // Culls per cascade against info.cull.planes and skips cascade 2 (far alpha-tested leaves are sub-texel).
+    encodeShadow(rp, cascadeIdx, lightViewProj, info = null) {
+      if (crownsCovering || cascadeIdx >= 2) return;
       const i = shadow ? sceneInputs() : null;
       if (!i) return;
       const key = sceneKey(i);
@@ -413,6 +450,34 @@ async function build(ctx) {
       }
       const {first, count} = slotsOf(i, 'shadow');
       if (count === 0) return;
+      const planes = info?.cull?.planes;
+      const recordsCpu = i.draw.recordsCpu;
+      const originsCpu = i.draw.originsCpu;
+      if (planes && recordsCpu && originsCpu) {
+        const dv = new DataView(recordsCpu);
+        const recBase = i.vis.binStart[BIN.FOLIAGE];
+        const minR = cascadeIdx >= 1 ? (info?.texel ?? 0) * 3.0 : 0;
+        let bound = false;
+        for (let s = 0; s < count; s++) {
+          const off = (recBase + s) * 64;
+          const r = dv.getFloat32(off + 12, true);
+          if (r < minR) continue;
+          const oi = dv.getUint32(off + 16, true) * 8;
+          const cx = originsCpu[oi] + dv.getFloat32(off, true);
+          const cy = originsCpu[oi + 1] + dv.getFloat32(off + 4, true);
+          const cz = originsCpu[oi + 2] + dv.getFloat32(off + 8, true);
+          if (!sphereInPlanes(planes, cx, cy, cz, r)) continue;
+          if (!bound) {
+            rp.setPipeline(shadow);
+            rp.setBindGroup(1, caster);
+            rp.setVertexBuffer(0, i.vertices);
+            rp.setIndexBuffer(i.indices, 'uint32');
+            bound = true;
+          }
+          rp.drawIndexedIndirect(i.vis.indirect, (first + s) * INDIRECT_ARGS_BYTES);
+        }
+        return;
+      }
       rp.setPipeline(shadow);
       rp.setBindGroup(1, caster);
       rp.setVertexBuffer(0, i.vertices);

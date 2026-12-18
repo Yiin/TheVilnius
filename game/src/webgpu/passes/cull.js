@@ -36,12 +36,18 @@ const COMPUTE = 0x4;
 const MAP_READ = 0x1;
 
 export const WORKGROUP = 64;
+export const EXPAND_WORKGROUP = 256;
+export const MAX_EXPAND_JOBS = 512;
+export const EXPAND_MIN_INSTANCES = 64;
 export const HIZ_TILE = 8;
 export const PARAMS_BYTES = 304;
 export const COUNTER_WORDS = 32;
 export const READBACK_RING = 3;
 export const MAX_ERROR_PX = 1;            // screen-space error a LOD may show
 export const FLAG_HIZ = 1;                // cull.wgsl CULL_FLAG_HIZ
+export const FLAG_EXPAND = 2;             // cull.wgsl CULL_FLAG_EXPAND
+export const FLAG_INST_CULL = 4;          // cull.wgsl CULL_FLAG_INST_CULL
+export const EXPAND_JOB_BYTES = 32;
 export const REGIONS = Object.freeze(['early', 'late', 'shadow']);
 // cull.wgsl CNT_* words.
 export const CNT = Object.freeze({EARLY: 0, LATE: 6, SHADOW: 12, CURSOR: 18, SHADOW_CURSOR: 19, CANDIDATES: 20, STATS: 21});
@@ -120,7 +126,7 @@ export function bufferSizes(recordCount, pairCap) {
 }
 
 /** CullParams (cull.wgsl). */
-export function packParams(cam, {recordCount, binStart, pairCap, width, height, mips, hiz}, out = new ArrayBuffer(PARAMS_BYTES)) {
+export function packParams(cam, {recordCount, binStart, pairCap, width, height, mips, hiz, expand = false, instCull = false}, out = new ArrayBuffer(PARAMS_BYTES)) {
   const f32 = new Float32Array(out), u32 = new Uint32Array(out);
   f32.set(cam.viewProjNoJitter, 0);
   f32.set(cam.prevViewProj ?? cam.viewProjNoJitter, 16);
@@ -129,7 +135,8 @@ export function packParams(cam, {recordCount, binStart, pairCap, width, height, 
   u32.set(binStart.slice(0, BIN.COUNT + 1), 56);
   f32.set([width, height, 1 / width, 1 / height], 64);
   f32.set([pixelsPerMetre(cam.proj, height), MAX_ERROR_PX, cam.near, 0], 68);
-  u32.set([recordCount, pairCap, hiz ? FLAG_HIZ : 0, mips], 72);
+  const flags = (hiz ? FLAG_HIZ : 0) | (expand ? FLAG_EXPAND : 0) | (instCull ? FLAG_INST_CULL : 0);
+  u32.set([recordCount, pairCap, flags, mips], 72);
   return out;
 }
 
@@ -157,10 +164,11 @@ async function build(ctx) {
   const storage = (binding) => entry(binding, {buffer: {type: 'storage'}});
   const emptyLayout = device.createBindGroupLayout({label: 'vt:cull:empty', entries: []});
   const sceneLayout = device.createBindGroupLayout({label: 'vt:cull:g1', entries: [
-    entry(0, {buffer: {type: 'read-only-storage'}}), entry(3, {buffer: {type: 'read-only-storage'}})]});
+    entry(0, {buffer: {type: 'read-only-storage'}}), entry(1, {buffer: {type: 'read-only-storage'}}),
+    entry(3, {buffer: {type: 'read-only-storage'}})]});
   const passLayout = device.createBindGroupLayout({label: 'vt:cull:g3', entries: [
     entry(0, {buffer: {type: 'uniform'}}), entry(1, {texture: {sampleType: 'unfilterable-float'}}),
-    storage(2), storage(3), storage(4), storage(5)]});
+    storage(2), storage(3), storage(4), storage(5), storage(6)]});
   const hizOut = entry(2, {storageTexture: {access: 'write-only', format: 'r32float'}});
   const hizDepthLayout = device.createBindGroupLayout({label: 'vt:cull:hiz-depth', entries: [
     entry(0, {texture: {sampleType: 'depth'}}), hizOut]});
@@ -172,6 +180,7 @@ async function build(ctx) {
     compute: {module, entryPoint}});
   const pipelines = {
     early: compute('vt:cull:early', cullLayout, cullModule, 'cullEarly'),
+    expand: compute('vt:cull:expand', cullLayout, cullModule, 'cullExpand'),
     late: compute('vt:cull:late', cullLayout, cullModule, 'cullLate'),
     hizDepth: compute('vt:cull:hiz-depth', device.createPipelineLayout({label: 'vt:cull:hiz-depth', bindGroupLayouts: [hizDepthLayout]}), hizModule, 'hizFromDepth'),
     hizReduce: compute('vt:cull:hiz-reduce', device.createPipelineLayout({label: 'vt:cull:hiz-reduce', bindGroupLayouts: [hizReduceLayout]}), hizModule, 'hizReduce'),
@@ -185,6 +194,8 @@ async function build(ctx) {
   };
   const params = fixed('params', PARAMS_BYTES, BUF.UNIFORM | BUF.COPY_DST);
   const counters = fixed('counters', COUNTER_WORDS * 4, BUF.STORAGE | BUF.COPY_DST | BUF.COPY_SRC);
+  const expandJobs = fixed('expand-jobs', MAX_EXPAND_JOBS * EXPAND_JOB_BYTES, BUF.STORAGE);
+  const dummyInstances = fixed('dummy-instances', 64, BUF.STORAGE);
   const ring = Array.from({length: READBACK_RING}, (_, i) => ({
     buffer: fixed(`readback-${i}`, COUNTER_WORDS * 4, BUF.MAP_READ | BUF.COPY_DST), state: 'free'}));
   track(VRAM_LABEL, fixedBytes);
@@ -197,9 +208,9 @@ async function build(ctx) {
   let hizValid = false;
   let hizGroups = null, hizGeneration = -1;
 
-  let input = null, inputGeneration = -1, inputRecords = null, inputOrigins = null, generation = 0;
+  let input = null, inputGeneration = -1, inputRecords = null, inputInstances = null, inputOrigins = null, generation = 0;
   let sceneGroup = null, passGroup = null;
-  let active = false, useHiz = false, count = 0, disposed = false;
+  let active = false, useHiz = false, useExpand = false, expandGroups = 0, count = 0, disposed = false;
   const bundles = new Map();
   const paramsData = new ArrayBuffer(PARAMS_BYTES);
   const firstInstance = Boolean(device.features?.has?.('indirect-first-instance'));
@@ -213,8 +224,9 @@ async function build(ctx) {
     const size = bufferSizes(capRecords, capPairs);
     indirect = device.createBuffer({label: 'vt:cull:indirect', size: size.indirect, usage: BUF.STORAGE | BUF.INDIRECT | BUF.COPY_DST});
     visibleIds = device.createBuffer({label: 'vt:cull:visible-ids', size: size.visibleIds, usage: BUF.STORAGE});
-    candidates = device.createBuffer({label: 'vt:cull:candidates', size: size.candidates, usage: BUF.STORAGE});
-    sizedBytes = size.indirect + size.visibleIds + size.candidates;
+    // Twice per-record slots: [0..recordCount) phase-2 candidates, [recordCount..2*recordCount) cached pairBase for cullLate.
+    candidates = device.createBuffer({label: 'vt:cull:candidates', size: size.candidates * 2, usage: BUF.STORAGE});
+    sizedBytes = size.indirect + size.visibleIds + size.candidates * 2;
     track(VRAM_LABEL, sizedBytes);
     return true;
   }
@@ -336,32 +348,50 @@ async function build(ctx) {
       }
       const pairCap = count + (input.instanceCount >>> 0);
       const grown = ensureBuffers(count, pairCap);
-      if (grown || input.generation !== inputGeneration || input.records !== inputRecords || input.origins !== inputOrigins
+      const instBuf = input.instances ?? dummyInstances;
+      if (grown || input.generation !== inputGeneration || input.records !== inputRecords || instBuf !== inputInstances || input.origins !== inputOrigins
           || scene.visibility?.recordCount !== count) {
         inputGeneration = input.generation;
         inputRecords = input.records;
+        inputInstances = instBuf;
         inputOrigins = input.origins;
         sceneGroup = device.createBindGroup({label: 'vt:cull:g1', layout: sceneLayout, entries: [
-          {binding: 0, resource: {buffer: input.records}}, {binding: 3, resource: {buffer: input.origins}}]});
+          {binding: 0, resource: {buffer: input.records}}, {binding: 1, resource: {buffer: instBuf}},
+          {binding: 3, resource: {buffer: input.origins}}]});
         passGroup = null;
         publish();
       }
       if (!passGroup) {
         passGroup = device.createBindGroup({label: 'vt:cull:g3', layout: passLayout, entries: [
           {binding: 0, resource: {buffer: params}}, {binding: 1, resource: hiz.sampled},
-          ...[indirect, visibleIds, candidates, counters].map((buffer, i) => ({binding: 2 + i, resource: {buffer}}))]});
+          ...[indirect, visibleIds, candidates, counters, expandJobs].map((buffer, i) => ({binding: 2 + i, resource: {buffer}}))]});
       }
       useHiz = hizUsable({frameIndex: frame.index ?? 0, historyReset: frame.historyReset ?? cam.historyReset, hizValid});
+      const instCount = input.instanceCount >>> 0;
+      useExpand = instCount > EXPAND_MIN_INSTANCES;
+      const useInstCull = useExpand && Boolean(input.instances);
+      expandGroups = useExpand ? Math.min(MAX_EXPAND_JOBS, Math.max(64, count)) : 0;
       profiler?.setCounter?.('cull.hizBypass', useHiz ? 0 : 1);
       device.queue.writeBuffer(params, 0, packParams(cam, {recordCount: count, binStart: input.binStart, pairCap: capPairs,
-        width: targets.width, height: targets.height, mips: hiz.size.mips, hiz: useHiz}, paramsData));
+        width: targets.width, height: targets.height, mips: hiz.size.mips, hiz: useHiz, expand: useExpand, instCull: useInstCull}, paramsData));
     },
 
     encode(encoder) {
       if (!active) return;
       encoder.clearBuffer(counters);
       encoder.clearBuffer(indirect, 0, 3 * count * INDIRECT_ARGS_BYTES);
-      dispatch(encoder, 'vt:cull:early', pipelines.early, Math.ceil(count / WORKGROUP));
+      const pass = encoder.beginComputePass({label: 'vt:cull:early'});
+      pass.setPipeline(pipelines.early);
+      pass.setBindGroup(0, emptyGroup);
+      pass.setBindGroup(1, sceneGroup);
+      pass.setBindGroup(2, emptyGroup);
+      pass.setBindGroup(3, passGroup);
+      pass.dispatchWorkgroups(Math.ceil(count / WORKGROUP));
+      if (useExpand) {
+        pass.setPipeline(pipelines.expand);
+        pass.dispatchWorkgroups(expandGroups);
+      }
+      pass.end();
     },
 
     encodeLate(encoder, frame) {
@@ -388,7 +418,7 @@ async function build(ctx) {
 
     dispose() {
       disposed = true;
-      for (const b of [params, counters, indirect, visibleIds, candidates, ...ring.map((s) => s.buffer)]) b?.destroy?.();
+      for (const b of [params, counters, expandJobs, dummyInstances, indirect, visibleIds, candidates, ...ring.map((s) => s.buffer)]) b?.destroy?.();
       untrack(VRAM_LABEL, fixedBytes + sizedBytes);
       freeHiz();
       bundles.clear();

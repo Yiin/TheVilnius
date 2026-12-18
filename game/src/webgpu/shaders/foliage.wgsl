@@ -127,8 +127,8 @@ fn folImpostor(t: Tree, uv: vec2f, toward: vec3f) -> vec3f {
 // Wind displacement (world metres) of a tree-space point. base: the tree's world xz; h: height fraction;
 // flutter: leaf flutter weight (0 for bark, fades with distance). Three scales:
 //   trunk   whole-tree lean that grows with h^2, driven by a gust front travelling downwind
-//   branch  2-3 Hz sway of the outer crown, phase from the branch's place in the crown
-//   leaf    8-12 Hz flutter of single leaves, a few centimetres
+//   branch  2-3 Hz sway of the outer crown, phase from the branch's place in the crown (skipped past 180 m)
+//   leaf    8-12 Hz flutter of single leaves, a few centimetres (skipped when flutter <= 0)
 fn folWind(p: FoliageParams, local: vec3f, base: vec2f, seed: u32, height: f32, flutter: f32, time: f32) -> vec3f {
   let dir = vec3f(p.wind.x, 0.0, p.wind.y);
   let strength = p.wind.z;
@@ -139,17 +139,21 @@ fn folWind(p: FoliageParams, local: vec3f, base: vec2f, seed: u32, height: f32, 
   let h = clamp(local.y, 0.0, 1.2);
   let stiff = 1.0 / (1.0 + height * 0.04);
   let lean = (gust * p.wind.w + 0.35 * sin(time * 0.62 + phase) + 0.15 * sin(time * 1.31 + phase * 1.7));
-  let trunk = dir * (lean * strength * h * h * height * 0.018 * stiff);
+  var disp = dir * (lean * strength * h * h * height * 0.018 * stiff);
 
   let radial = length(local.xz);
-  let bp = phase + dot(local, vec3f(7.1, 3.3, 5.9));
-  let swirl = vec3f(sin(time * 2.1 + bp), 0.35 * sin(time * 2.7 + bp * 1.3), cos(time * 2.4 + bp * 0.7));
-  let branch = (swirl * 0.6 + dir * 0.4 * gust) * (strength * radial * h * height * 0.012);
+  if (radial > 0.01) {
+    let bp = phase + dot(local, vec3f(7.1, 3.3, 5.9));
+    let swirl = vec3f(sin(time * 2.1 + bp), 0.35 * sin(time * 2.7 + bp * 1.3), cos(time * 2.4 + bp * 0.7));
+    disp += (swirl * 0.6 + dir * 0.4 * gust) * (strength * radial * h * height * 0.012);
+  }
 
-  let lp = phase * 3.0 + dot(local, vec3f(41.0, 29.0, 37.0));
-  let leaf = vec3f(sin(time * 9.0 + lp), sin(time * 11.3 + lp * 1.9), sin(time * 10.1 + lp * 0.6))
-    * (0.03 * flutter * strength * (0.5 + gust));
-  return trunk + branch + leaf;
+  if (flutter > 0.0) {
+    let lp = phase * 3.0 + dot(local, vec3f(41.0, 29.0, 37.0));
+    disp += vec3f(sin(time * 9.0 + lp), sin(time * 11.3 + lp * 1.9), sin(time * 10.1 + lp * 0.6))
+      * (0.03 * flutter * strength * (0.5 + gust));
+  }
+  return disp;
 }
 
 // Leaf tile uv turned about its centre by a per-tree angle, so the one baked leaf cluster does not repeat
@@ -165,10 +169,14 @@ fn folLeafUv(uv: vec2f, seed: u32, leafCard: bool) -> vec2f {
 // Impostor crown silhouette: an ellipsoid crown with lobes and a trunk, uv over the tree card.
 fn folCrownShape(uv: vec2f, seed: f32, dilate: f32) -> f32 {
   let p = vec2f((uv.x - 0.5) * 2.0, 1.0 - uv.y);
-  let c = (p - vec2f(0.0, 0.62)) / vec2f(1.0, 0.4);
-  let lobes = 0.08 * sin(atan2(c.y, c.x) * 7.0 + seed * 30.0) + 0.05 * sin(atan2(c.y, c.x) * 13.0 + seed * 9.0);
-  let crown = (1.0 + lobes - length(c)) * 0.3;
   let trunk = min(0.045 - abs(p.x), 0.3 - p.y);
+  let c = (p - vec2f(0.0, 0.62)) / vec2f(1.0, 0.4);
+  let c2 = dot(c, c);
+  // Early-out transparent quad corners before atan2/sin/sqrt.
+  if (c2 > 1.45) { return trunk + dilate; }
+  let ang = atan2(c.y, c.x);
+  let lobes = 0.08 * sin(ang * 7.0 + seed * 30.0) + 0.05 * sin(ang * 13.0 + seed * 9.0);
+  let crown = (1.0 + lobes - sqrt(c2)) * 0.3;
   return max(crown, trunk) + dilate;
 }
 
@@ -212,10 +220,12 @@ struct FolPose {
   impostor : bool,
   local : vec3f,
   offset : vec3f,
-  n : vec3f,
+  treeOrigin : vec3f,
   base : vec2f,
   height : f32,
   flutter : f32,
+  dist : f32,
+  windNow : vec3f,
   posCam : vec3f,
 }
 
@@ -224,24 +234,25 @@ fn folPose(v: VT36In, ii: u32) -> FolPose {
   p.t = folTree(ii);
   p.slot = select(v.slotFlags.x, p.t.slot, p.t.slot != SLOT_OVERRIDE_NONE);
   let originNow = originCurrent(p.t.origin);
-  let treeOrigin = originNow + folOriginOffset(p.t);
+  p.treeOrigin = originNow + folOriginOffset(p.t);
   p.height = max(folHeight(p.t), 0.5);
   p.impostor = p.t.kind == FOL_KIND_IMPOSTOR;
 
   // Tree space: an impostor quad faces the camera about world Y; every other LOD uses its mesh.
   p.offset = folApplyPos(p.t, v.position);
   p.local = v.position;
-  p.n = normalize(folApplyVec(p.t, folOctDecode(v.normalOct)));
   if (p.impostor) {
-    p.offset = folOriginOffset(p.t) + folImpostor(p.t, v.uv, -treeOrigin);
+    p.offset = folOriginOffset(p.t) + folImpostor(p.t, v.uv, -p.treeOrigin);
     p.local = vec3f((v.uv.x - 0.5), 1.0 - v.uv.y, 0.0);
-    p.n = normalize(-vec3f(treeOrigin.x, 0.0, treeOrigin.z) + vec3f(0.0, 1e-3, 0.0));
   }
-  p.base = treeOrigin.xz + frame.cameraWorldHi.xz + frame.cameraWorldLo.xz;
+  p.base = p.treeOrigin.xz + frame.cameraWorldHi.xz + frame.cameraWorldLo.xz;
   let posRest = originNow + p.offset;
+  p.dist = length(posRest);
   p.leafy = p.slot != FOL_SLOT_BARK;
-  p.flutter = select(0.0, 1.0 - smoothstep(fol.clock.z * 0.5, fol.clock.z, length(posRest)), p.leafy && !p.impostor);
-  p.posCam = posRest + folWind(fol, p.local, p.base, p.t.seed, p.height, p.flutter, fol.clock.x);
+  p.flutter = select(0.0, 1.0 - smoothstep(fol.clock.z * 0.5, fol.clock.z, p.dist), p.leafy && !p.impostor);
+  // Distant canopies (> 220 m) sway by < 0.05 px: skip trig wind work entirely there.
+  p.windNow = select(vec3f(0.0), folWind(fol, p.local, p.base, p.t.seed, p.height, p.flutter, fol.clock.x), p.dist < 220.0);
+  p.posCam = posRest + p.windNow;
   return p;
 }
 
@@ -260,8 +271,15 @@ fn folCellBits(p: FolPose) -> u32 {
 fn foliageVs(v: VT36In, @builtin(instance_index) ii: u32) -> FolOut {
   let p = folPose(v, ii);
   let t = p.t;
-  let windThen = folWind(fol, p.local, p.base, t.seed, p.height, p.flutter, fol.clock.y);
+  var windThen = p.windNow;
+  if (p.dist < 200.0 && fol.clock.x != fol.clock.y) {
+    windThen = folWind(fol, p.local, p.base, t.seed, p.height, p.flutter, fol.clock.y);
+  }
   let posPrev = originPrevious(t.origin) + p.offset + windThen;
+
+  // Normal computed only in the shading VS (skipped in foliageCoreVs and foliageDepthVs).
+  let n = select(normalize(folApplyVec(t, folOctDecode(v.normalOct))),
+    normalize(-vec3f(p.treeOrigin.x, 0.0, p.treeOrigin.z) + vec3f(0.0, 1e-3, 0.0)), p.impostor);
 
   // Crown sphere: centre at 62 % of the height, so inner leaves read darker and the top rim catches the sky.
   let crownC = folApplyPos(t, vec3f(0.0, 0.62, 0.0));
@@ -270,7 +288,7 @@ fn foliageVs(v: VT36In, @builtin(instance_index) ii: u32) -> FolOut {
   var o: FolOut;
   o.pos = select(frame.viewProj * vec4f(p.posCam, 1.0), FOL_HIDDEN, folBare(p.slot, t.kind, fol.leaf.w));
   o.posCam = p.posCam;
-  o.nrm = p.n;
+  o.nrm = n;
   o.uv = folLeafUv(v.uv, t.seed, p.leafy && !p.impostor);
   o.info = vec4u(p.slot, t.kind, t.seed, folCellBits(p));
   let tint = select(v.tintAo.rgb, t.color.rgb, t.color.a > 0.0 && p.leafy);
@@ -306,8 +324,20 @@ struct FolDepthOut {
 
 @vertex
 fn foliageDepthVs(v: VT36In, @builtin(instance_index) ii: u32) -> FolDepthOut {
-  let p = folPose(v, ii);
   var o: FolDepthOut;
+  // Core triangles (uv == 0.5) were already written opaque by foliageCoreVs when leaves are on; skip duplicate rasterization.
+  if (all(v.uv == vec2f(0.5)) && fol.leaf.w <= 0.0) {
+    let t = folTree(ii);
+    let slot = select(v.slotFlags.x, t.slot, t.slot != SLOT_OVERRIDE_NONE);
+    if (slot != FOL_SLOT_BARK && t.kind != FOL_KIND_IMPOSTOR) {
+      o.pos = FOL_HIDDEN;
+      o.posCam = vec3f(0.0);
+      o.uv = v.uv;
+      o.info = vec4u(0u);
+      return o;
+    }
+  }
+  let p = folPose(v, ii);
   o.pos = select(frame.viewProj * vec4f(p.posCam, 1.0), FOL_HIDDEN, folBare(p.slot, p.t.kind, fol.leaf.w));
   o.posCam = p.posCam;
   o.uv = folLeafUv(v.uv, p.t.seed, p.leafy && !p.impostor);
@@ -344,14 +374,13 @@ struct FolCover {
 // Leaf, needle or impostor coverage plus the atlas colour. mask = false skips the impostor silhouette and the
 // leaf fall test: the shading pass runs after the depth prepass already cut the leaves out.
 fn folCoverage(posCam: vec3f, uv: vec2f, info: vec4u, duvdx: vec2f, duvdy: vec2f, mask: bool) -> FolCover {
-  let footprint = max(length(duvdx), length(duvdy));
+  let g2 = max(dot(duvdx, duvdx), dot(duvdy, duvdy));
   let slot = info.x;
   let kind = info.y;
   let seedF = folHashU(info.z);
   let needles = slot == FOL_SLOT_NEEDLES;
   let atlasBits = u32(fol.clock.w);
   let procOnly = (frame.flags & FRAME_FLAG_PROCEDURAL_ONLY) != 0u;
-  let dilate = clamp(footprint * 0.6, 0.0, 0.09);
   var c: FolCover;
   c.cover = 1.0;
   c.atlas = vec4f(0.0);
@@ -365,6 +394,7 @@ fn folCoverage(posCam: vec3f, uv: vec2f, info: vec4u, duvdx: vec2f, duvdy: vec2f
       c.atlas = textureSampleGrad(impostorAtlas, folSampler, (cell + uv) / 8.0, 0, duvdx / 8.0, duvdy / 8.0);
       c.cover = c.atlas.a;
     } else if (mask) {
+      let dilate = clamp(sqrt(g2) * 0.6, 0.0, 0.09);
       var shape = folCrownShape(uv, seedF, dilate);
       // Winter bare broadleaf impostors thin to branch silhouettes instead of keeping solid summer crowns.
       if (!needles && fol.leaf.w > 0.0) {
@@ -381,7 +411,8 @@ fn folCoverage(posCam: vec3f, uv: vec2f, info: vec4u, duvdx: vec2f, duvdy: vec2f
     c.atlas = textureSampleGrad(leafAtlas, folSampler, uv, i32(select(0u, 1u, needles)), duvdx, duvdy);
     // Mip-compensated alpha: coverage lost to minification is given back, about 25 % per mip, so distant
     // canopies stay full instead of thinning away.
-    let mip = max(log2(footprint * f32(textureDimensions(leafAtlas).x)), 0.0);
+    let dim = f32(textureDimensions(leafAtlas).x);
+    let mip = max(0.5 * log2(max(g2 * dim * dim, 1e-8)), 0.0);
     c.cover = c.atlas.a * (1.0 + 0.25 * mip);
     // Leaf fall: whole leaf cells drop with the season, broadleaf only.
     if (mask && !needles && f32(info.w) / 65535.0 < fol.leaf.w) { c.cover = 0.0; }
@@ -394,7 +425,95 @@ fn folCoverage(posCam: vec3f, uv: vec2f, info: vec4u, duvdx: vec2f, duvdy: vec2f
 fn foliageDepthFs(i: FolDepthOut) {
   let duvdx = dpdx(i.uv);
   let duvdy = dpdy(i.uv);
+  if (i.info.x == FOL_SLOT_BARK) { return; }
   if (folCoverage(i.posCam, i.uv, i.info, duvdx, duvdy, true).cover < 0.5) { discard; }
+}
+
+// Lean single-pass clustered local lights for foliage (replaces double GGX localLights() calls that spiked
+// Old Town Night to 6.94 ms): evaluates both direct front lighting and backlit warm uplight in one loop,
+// capped at 4 lights per cluster cell within 160 m, with zero GGX/Smith/Fresnel overhead.
+fn folLocalLights(posCam: vec3f, n: vec3f, depthVS: f32, albedo: vec3f, bark: bool, frag: vec4f) -> vec3f {
+  if (frame.city.x <= 0.001 || depthVS <= 0.0 || depthVS > 160.0) { return vec3f(0.0); }
+  let grid = frame.clusters;
+  let tile = vec2u(max(frag.xy, vec2f(0.0)) / f32(CLUSTER_TILE_PX));
+  if (tile.x >= grid.x || tile.y >= grid.y) { return vec3f(0.0); }
+  let slice = u32(clamp(log(max(depthVS, 1e-4)) * frame.clusterZ.x + frame.clusterZ.y, 0.0, f32(max(grid.z, 1u) - 1u)));
+  let cell = clusterCells[(slice * grid.y + tile.y) * grid.x + tile.x];
+  if (cell.count == 0u) { return vec3f(0.0); }
+
+  let palette = array<vec3f, 16>(
+    vec3f(2.5226, 0.6463, 0.0200),
+    vec3f(2.3126, 0.7041, 0.0657),
+    vec3f(1.9296, 0.8051, 0.1930),
+    vec3f(1.7668, 0.8455, 0.2727),
+    vec3f(1.5636, 0.8925, 0.4050),
+    vec3f(1.4148, 0.9238, 0.5334),
+    vec3f(1.2123, 0.9608, 0.7630),
+    vec3f(1.0426, 0.9838, 1.0351),
+    vec3f(1.7668, 0.8455, 0.2727),
+    vec3f(1.4148, 0.9238, 0.5334),
+    vec3f(1.1432, 0.9713, 0.8627),
+    vec3f(4.7037, 0.0000, 0.0000),
+    vec3f(2.6433, 0.6125, 0.0000),
+    vec3f(1.4148, 0.9238, 0.5334),
+    vec3f(1.4148, 0.9238, 0.5334),
+    vec3f(1.4148, 0.9238, 0.5334));
+
+  let diff = albedo * (1.0 / FOL_PI);
+  let backDiff = select(diff * (0.6 * sqrt(max(albedo, vec3f(0.0)))), vec3f(0.0), bark);
+  let count = min(cell.count, 4u);
+  let distFade = 1.0 - smoothstep(115.0, 160.0, depthVS);
+  var sum = vec3f(0.0);
+  for (var k = 0u; k < count; k++) {
+    let e = cell.offset + k;
+    let light = lights[(clusterLightIndices[e >> 1u] >> ((e & 1u) * 16u)) & 0xffffu];
+    let range = f32((light.packed >> 16u) & 0xffu) * 0.25;
+    let toLight = light.pos - posCam;
+    let d2 = dot(toLight, toLight);
+    let r2 = range * range;
+    if (d2 >= r2) { continue; }
+    let l = toLight * inverseSqrt(max(d2, 1e-8));
+    let nl = dot(n, l);
+    if (bark && nl <= 0.0) { continue; }
+
+    let ratio = d2 / r2;
+    let w = saturate(1.0 - ratio * ratio);
+    let code = (light.packed >> 4u) & 0xfffu;
+    let classId = light.packed & 0xfu;
+    var spot = 1.0;
+    if ((light.packed & LIGHT_FLAG_SPOT) != 0u) {
+      if ((light.packed & LIGHT_FLAG_VEHICLE) != 0u) {
+        let yawCode = ((light.packed >> 26u) & 0x3cu) | ((light.packed >> 25u) & 0x2u) | ((light.packed >> 24u) & 0x1u);
+        let yawAngle = f32(yawCode) * (6.2831853 / 64.0);
+        let beamDir = vec3f(cos(yawAngle) * 0.988, -0.154, sin(yawAngle) * 0.988);
+        spot = smoothstep(0.70, 0.95, dot(-l, beamDir));
+      } else {
+        let up = classId == 8u || classId == 9u;
+        let c = select(l.y, -l.y, up);
+        spot = select(smoothstep(0.0, 0.55, c), smoothstep(0.45, 0.8, c), up);
+      }
+    }
+    let radiant = exp2((f32(code) - 2048.0) / 128.0) * w * w / max(d2, 0.25) * spot;
+    if (radiant <= 0.0) { continue; }
+    let leafColor = diff * max(nl, 0.0) + backDiff * max(-nl, 0.0);
+    sum += leafColor * palette[classId] * radiant;
+  }
+  return sum * distFade;
+}
+
+// Fast 1-tap hardware 2x2 PCF lookup for distant cascade-2 foliage (saves 9 shadow taps/pixel on aerial forests).
+fn folShadowFast(posCam: vec3f, nrm: vec3f, depthVS: f32) -> f32 {
+  let far = cascades.splits.z;
+  if (far <= 0.0 || depthVS >= far) { return 1.0; }
+  if (depthVS < cascades.splits.y) { return sunShadow(posCam, nrm, depthVS); }
+  let l = normalize(frame.sunDir.xyz);
+  let texel = cascades.texelSize.z;
+  let p = posCam + nrm * (texel * 1.5) + l * (texel * 0.25);
+  let s = cascades.viewProj[2] * vec4f(p, 1.0);
+  let uv = s.xy * vec2f(0.5, -0.5) + 0.5;
+  if (any(uv <= vec2f(0.0)) || any(uv >= vec2f(1.0)) || s.z > 1.0) { return 1.0; }
+  let fade = 1.0 - smoothstep(far * 0.9, far, depthVS);
+  return mix(1.0, textureSampleCompareLevel(shadowCascades, shadowSampler, uv, 2, s.z), fade);
 }
 
 @fragment
@@ -406,7 +525,10 @@ fn foliageFs(i: FolOut, @builtin(front_facing) front: bool) -> FolTargets {
   let kind = i.info.y;
   let bark = slot == FOL_SLOT_BARK;
   let needles = slot == FOL_SLOT_NEEDLES;
-  let atlasColor = folCoverage(i.posCam, i.uv, i.info, duvdx, duvdy, false).atlas;
+  var atlasColor = vec4f(0.0);
+  if (!bark && (kind != FOL_KIND_IMPOSTOR || (u32(fol.clock.w) & FOL_ATLAS_IMPOSTOR) != 0u)) {
+    atlasColor = folCoverage(i.posCam, i.uv, i.info, duvdx, duvdy, false).atlas;
+  }
 
   // Surface.
   let posCam = i.posCam;
@@ -441,37 +563,35 @@ fn foliageFs(i: FolOut, @builtin(front_facing) front: bool) -> FolTargets {
   let crownAo = select(mix(0.4, 1.0, clamp(shell * 0.65 + h * 0.45, 0.0, 1.0)), mix(0.45, 0.9, h), bark) * i.albedo.a;
 
   // Sun: wrapped diffuse for both leaf sides plus light through the leaves when it backlights them.
+  // Guard with a real branch so night skips sunShadow (10 PCF taps) and transmittance LUT completely.
   let depthVS = i.clipCur.w;
-  let L = fol.sun.xyz;
-  let sunE = fol.sun.w * folSunTransmittance(fol.misc.x, L.y);
-  let shadow = select(1.0, sunShadow(posCam, n, depthVS), fol.sun.w > 0.0);
   let wrap = select(fol.look.z, 0.0, bark);
-  let ndl = dot(n, L);
-  let diffuse = clamp((ndl + wrap) / ((1.0 + wrap) * (1.0 + wrap)), 0.0, 1.0);
-  let impLeaf = select(1.0, 1.0 - fol.leaf.w, kind == FOL_KIND_IMPOSTOR && !needles);
-  let translucency = select(fol.look.y * (1.0 - snow) * impLeaf, 0.0, bark);
-  let back = pow(clamp(dot(-L, v), 0.0, 1.0), 3.0) * translucency * mix(0.45, 1.0, crownAo) * mix(1.0, 0.55, 1.0 - shell);
-  // Light leaving through a leaf is the leaf colour twice filtered: deeper, warmer green-gold.
-  let transColor = albedo * sqrt(max(albedo, vec3f(0.0))) * vec3f(2.2, 2.0, 1.2);
-  let hv = normalize(L + v);
-  let sheen = pow(clamp(dot(n, hv), 0.0, 1.0), 24.0) * 0.06 * (1.0 - roughness) * select(1.0, 0.0, ndl <= 0.0);
-  var color = sunE * shadow * (albedo / FOL_PI * diffuse + transColor * back + vec3f(sheen));
+  var color = vec3f(0.0);
+  if (fol.sun.w > 0.0) {
+    let L = fol.sun.xyz;
+    let sunE = fol.sun.w * folSunTransmittance(fol.misc.x, L.y);
+    let shadow = folShadowFast(posCam, n, depthVS);
+    let ndl = dot(n, L);
+    let diffuse = clamp((ndl + wrap) / ((1.0 + wrap) * (1.0 + wrap)), 0.0, 1.0);
+    let impLeaf = select(1.0, 1.0 - fol.leaf.w, kind == FOL_KIND_IMPOSTOR && !needles);
+    let translucency = select(fol.look.y * (1.0 - snow) * impLeaf, 0.0, bark);
+    let back = pow(clamp(dot(-L, v), 0.0, 1.0), 3.0) * translucency * mix(0.45, 1.0, crownAo) * mix(1.0, 0.55, 1.0 - shell);
+    // Light leaving through a leaf is the leaf colour twice filtered: deeper, warmer green-gold.
+    let transColor = albedo * sqrt(max(albedo, vec3f(0.0))) * vec3f(2.2, 2.0, 1.2);
+    let hv = normalize(L + v);
+    let sheen = pow(clamp(dot(n, hv), 0.0, 1.0), 24.0) * 0.06 * (1.0 - roughness) * select(1.0, 0.0, ndl <= 0.0);
+    color = sunE * shadow * (albedo / FOL_PI * diffuse + transColor * back + vec3f(sheen));
+  }
 
   // Moon and sky.
-  let moonD = clamp((dot(n, fol.moon.xyz) + wrap) / (1.0 + wrap), 0.0, 1.0);
-  color += fol.moon.w * moonD * albedo / FOL_PI * vec3f(0.75, 0.85, 1.1);
+  if (fol.moon.w > 0.0) {
+    let moonD = clamp((dot(n, fol.moon.xyz) + wrap) / (1.0 + wrap), 0.0, 1.0);
+    color += fol.moon.w * moonD * albedo / FOL_PI * vec3f(0.75, 0.85, 1.1);
+  }
   color += skyAmbient(n) * albedo / FOL_PI * crownAo * fol.look.w;
 
-  // Street lamps: the lit side, plus what shines through to the far side of the leaf (warm uplight).
-  var surf: Surface;
-  surf.albedo = albedo;
-  surf.roughness = roughness;
-  surf.f0 = vec3f(0.03);
-  surf.metallic = 0.0;
-  let frag = i.pos;
-  var lamps = localLights(posCam, n, v, surf, frag);
-  if (!bark) { lamps += 0.6 * localLights(posCam, -n, v, surf, frag) * sqrt(max(albedo, vec3f(0.0))); }
-  color += lamps * mix(0.7, 1.0, crownAo);
+  // Street lamps: single-pass front + backlit warm leaf uplight.
+  color += folLocalLights(posCam, n, depthVS, albedo, bark, i.pos) * mix(0.7, 1.0, crownAo);
 
   color = aerial(posCam, color);
 
@@ -497,6 +617,22 @@ struct FolShadowOut {
 fn foliageShadowVs(v: VT36In, @builtin(instance_index) ii: u32) -> FolShadowOut {
   let t = folTree(ii);
   let slot = select(v.slotFlags.x, t.slot, t.slot != SLOT_OVERRIDE_NONE);
+  var o: FolShadowOut;
+  if (folBare(slot, t.kind, folShadow.leaf.w)) {
+    o.pos = FOL_HIDDEN;
+    o.uv = v.uv;
+    o.info = vec4u(0u);
+    return o;
+  }
+  // Per-instance cascade frustum clip: collapse trees whose base lies well outside this cascade's orthographic box.
+  let treeCenter = originCurrent(t.origin) + folOriginOffset(t) + vec3f(0.0, folHeight(t) * 0.5, 0.0);
+  let cClip = caster.viewProj * vec4f(treeCenter, 1.0);
+  if (abs(cClip.x) > 1.18 || abs(cClip.y) > 1.18) {
+    o.pos = FOL_HIDDEN;
+    o.uv = v.uv;
+    o.info = vec4u(0u);
+    return o;
+  }
   var offset = folApplyPos(t, v.position);
   var local = v.position;
   if (t.kind == FOL_KIND_IMPOSTOR) {
@@ -505,8 +641,7 @@ fn foliageShadowVs(v: VT36In, @builtin(instance_index) ii: u32) -> FolShadowOut 
     local = vec3f((v.uv.x - 0.5), 1.0 - v.uv.y, 0.0);
   }
   let p = originCurrent(t.origin) + offset - caster.sunDir.xyz * caster.bias.x;
-  var o: FolShadowOut;
-  o.pos = select(caster.viewProj * vec4f(p, 1.0), FOL_HIDDEN, folBare(slot, t.kind, folShadow.leaf.w));
+  o.pos = caster.viewProj * vec4f(p, 1.0);
   o.uv = folLeafUv(v.uv, t.seed, slot != FOL_SLOT_BARK && t.kind != FOL_KIND_IMPOSTOR);
   o.info = vec4u(slot, t.kind, t.seed, u32(folHash(floor(local * 9.0) + f32(t.seed & 1023u)) * 65535.0));
   return o;

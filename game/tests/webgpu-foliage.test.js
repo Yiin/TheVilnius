@@ -215,3 +215,67 @@ test('baked leaf masks: opaque leaf middles, clear corners, a full mip chain who
     assert.ok(Math.abs(mean(levels[3][layer]) - c0) < 3);
   }
 });
+
+test('foliage uses single-pass folLocalLights, branches sunShadow, culls shadow cascades, and yields to crowns', async () => {
+  const code = stripComments(await readShader('foliage'));
+  assert.match(code, /fn folLocalLights\(/);
+  assert.doesNotMatch(code, /localLights\(/, 'double GGX localLights replaced by single-pass folLocalLights');
+  assert.match(code, /if \(fol\.sun\.w > 0\.0\)/, 'night branches past sunShadow PCF');
+
+  const device = fakeDevice();
+  const {scene} = fakeScene(10);
+  // Build CPU record + origin arrays for the 5 BIN_FOLIAGE records (indices 3..7): only record 4 lies inside x >= 0.
+  const recordsCpu = new ArrayBuffer(10 * 64);
+  const dv = new DataView(recordsCpu);
+  const originsCpu = new Float32Array(10 * 8);
+  for (let r = 3; r < 8; r++) {
+    const off = r * 64;
+    dv.setFloat32(off + 0, r === 4 ? 10 : -50, true); // sphere.x
+    dv.setFloat32(off + 12, 5, true);                  // sphere.w (radius)
+    dv.setUint32(off + 16, r, true);                   // originIndex
+  }
+  scene.drawBuffers.recordsCpu = recordsCpu;
+  scene.drawBuffers.originsCpu = originsCpu;
+
+  const pools = {
+    geometry: {banks: {VT36: [{buffer: {name: 'vt36'}}], index: [{buffer: {name: 'idx'}}]}},
+    sky: {sampler: {}, transmittance: {}, skyView: {}, aerial: {}},
+    renderAssets: {},
+  };
+  const ctx = {device, pools, scene, targets: {shadowCascades: {format: 'depth32float'}},
+    shaders: createShaderLib({read: readShader})};
+  const pass = await createPass(ctx);
+  const frame = {index: 0, time: 10, camera: {position: [100, 50, 100], cameraWorldHi: [100, 50, 100], cameraWorldLo: [0, 0, 0]},
+    uniforms: {name: 'frame'}, stats: {calls: 0}, attach: (name) => ({name})};
+  pass.prepare(frame);
+
+  // Cascade 2 skips foliage shadow casting completely.
+  const sp2 = recorder();
+  pass.encodeShadow(sp2.api, 2, new Float32Array(16), {cull: {planes: [[1, 0, 0, 0]]}, texel: 1.0});
+  assert.equal(sp2.calls.length, 0, 'cascade 2 skips foliage shadows');
+
+  // Cascade 0 with plane x >= 0 draws ONLY record 4 (slot 20 + 4 = 24).
+  const sp0 = recorder();
+  pass.encodeShadow(sp0.api, 0, new Float32Array(16), {cull: {planes: [[1, 0, 0, 0]]}, texel: 0.1});
+  const draws = sp0.calls.filter((c) => c[0] === 'drawIndexedIndirect');
+  assert.deepEqual(draws.map((c) => c[2]), [24 * INDIRECT_ARGS_BYTES]);
+
+  // Without terrainHeight or scene.crownsActive, resident crowns alone do not hide Tyaicoon trees on hills.
+  pools.renderAssets.crowns = {getResidentChunks: () => [{count: 5000, bounds: [0, 0, 2000, 2000]}]};
+  pass.prepare(frame);
+  const spNoTerrain = recorder();
+  pass.encodeShadow(spNoTerrain.api, 0, new Float32Array(16), {cull: {planes: [[1, 0, 0, 0]]}, texel: 0.1});
+  assert.equal(spNoTerrain.calls.filter((c) => c[0] === 'drawIndexedIndirect').length, 1, 'keeps foliage until crowns have terrain');
+
+  // Once terrainHeight (or scene.crownsActive) is wired and crowns cover the camera, foliage yields cleanly.
+  scene.terrainHeight = {kind: 'grid'};
+  pass.prepare(frame);
+  const enc = recorder();
+  pass.encode(enc.api, frame);
+  pass.encodeLate(enc.api, frame);
+  const spCrowns = recorder();
+  pass.encodeShadow(spCrowns.api, 0, new Float32Array(16), {cull: {planes: [[1, 0, 0, 0]]}, texel: 0.1});
+  assert.equal(enc.calls.length, 0, 'eye pass yields to active crowns');
+  assert.equal(spCrowns.calls.length, 0, 'shadow pass yields to active crowns');
+  pass.dispose();
+});
