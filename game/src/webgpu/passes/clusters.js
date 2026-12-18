@@ -45,6 +45,32 @@ export function depthSlice(depth, [scale, bias], slices = CLUSTER.slices) {
   return Math.trunc(Math.min(slices - 1, Math.max(0, s)));
 }
 
+/**
+ * View-space box of one cluster (x right, y up, depth positive): the tile's pixel rect on the slice's near and far
+ * depth planes. Mirrors clusterAssign in clusters.wgsl. Slice 0 starts at depth 0 and the last slice is open-ended.
+ */
+export function clusterBox(tx, ty, slice, {width, height, projX, projY, near, far}, slices = CLUSTER.slices) {
+  const [scale, bias] = sliceParams(near, far, slices);
+  const zn = slice > 0 ? Math.exp((slice - bias) / scale) : 0;
+  const zf = slice + 1 >= slices ? 1e9 : Math.exp((slice + 1 - bias) / scale);
+  const x0 = tx * CLUSTER.tilePx, x1 = Math.min(x0 + CLUSTER.tilePx, width);
+  const y0 = ty * CLUSTER.tilePx, y1 = Math.min(y0 + CLUSTER.tilePx, height);
+  const nx = [x0 / width * 2 - 1, x1 / width * 2 - 1], ny = [1 - y1 / height * 2, 1 - y0 / height * 2];
+  const xs = [nx[0] * zn, nx[0] * zf, nx[1] * zn, nx[1] * zf].map((v) => v / projX);
+  const ys = [ny[0] * zn, ny[0] * zf, ny[1] * zn, ny[1] * zf].map((v) => v / projY);
+  return {lo: [Math.min(...xs), Math.min(...ys), zn], hi: [Math.max(...xs), Math.max(...ys), zf]};
+}
+
+/** Exact sphere vs box test clusterAssign uses: squared distance from the lamp centre (view space) to the box. */
+export function sphereTouchesBox(center, radius, {lo, hi}) {
+  let d2 = 0;
+  for (let i = 0; i < 3; i++) {
+    const d = Math.max(lo[i] - center[i], center[i] - hi[i], 0);
+    d2 += d * d;
+  }
+  return d2 <= radius * radius;
+}
+
 /** Cluster index of a fragment: tile under (x, y) px, then slice. Same order as both shaders. */
 export function clusterIndex(x, y, slice, {tilesX, tilesY}) {
   const tx = Math.floor(x / CLUSTER.tilePx), ty = Math.floor(y / CLUSTER.tilePx);

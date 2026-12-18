@@ -5,7 +5,9 @@
 //   lightCompact    per resident light: cull again and append the survivors of the strongest bins that fit
 //                   VISIBLE_LIGHT_CAP to the visible list, camera-relative and scaled by the lamp power.
 //   clusterAssign   per 32x32 px tile: gather the visible lights whose screen box covers the tile, sort them by key
-//                   (strongest first), then give each of the 24 depth slices its first CLUSTER_MAX_LIGHTS lights.
+//                   (strongest first), then give each of the 24 depth slices its first CLUSTER_MAX_LIGHTS lights
+//                   whose sphere touches the cluster's view-space box (exact sphere vs AABB, so far slices keep
+//                   only the lamps that reach them).
 // The key is the light's importance (top 15 bits of its f32) above its 17-bit resident index. Keys are unique, so
 // which lights a full cluster keeps never depends on thread order. Everything dropped is counted in `counters`.
 
@@ -49,6 +51,12 @@ struct Culled {
 fn depthSlice(z: f32) -> u32 {
   let s = log(max(z, 1e-4)) * frame.clusterZ.x + frame.clusterZ.y;
   return u32(clamp(s, 0.0, f32(frame.clusters.z - 1u)));
+}
+
+// Squared distance from a view-space point (x, y, depth) to a view-space box lo..hi.
+fn boxDistSq(p: vec3f, lo: vec3f, hi: vec3f) -> f32 {
+  let d = max(max(lo - p, p - hi), vec3f(0.0));
+  return dot(d, d);
 }
 
 fn cullLight(index: u32) -> Culled {
@@ -271,6 +279,19 @@ fn clusterAssign(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_ind
   // 4. One thread per depth slice takes its first CLUSTER_MAX_LIGHTS lights in key order.
   let grid = frame.clusters;
   if (lid < grid.z) {
+    // This cluster's view-space box: the tile's pixel rect on the slice's near and far depth planes.
+    let sliceScale = frame.clusterZ.x;
+    let zn = select(0.0, exp((f32(lid) - frame.clusterZ.y) / sliceScale), lid > 0u);
+    let zf = select(exp((f32(lid + 1u) - frame.clusterZ.y) / sliceScale), 1e9, lid + 1u >= grid.z);
+    let size = frame.screen.xy;
+    let px0 = vec2f(tile) * f32(CLUSTER_TILE_PX);
+    let px1 = min(px0 + f32(CLUSTER_TILE_PX), size);
+    let nx = vec2f(px0.x, px1.x) / size.x * 2.0 - 1.0;
+    let ny = 1.0 - vec2f(px1.y, px0.y) / size.y * 2.0;
+    let xs = vec4f(nx.x * zn, nx.x * zf, nx.y * zn, nx.y * zf) / params.proj.x;
+    let ys = vec4f(ny.x * zn, ny.x * zf, ny.y * zn, ny.y * zf) / params.proj.y;
+    let boxLo = vec3f(min(min(xs.x, xs.y), min(xs.z, xs.w)), min(min(ys.x, ys.y), min(ys.z, ys.w)), zn);
+    let boxHi = vec3f(max(max(xs.x, xs.y), max(xs.z, xs.w)), max(max(ys.x, ys.y), max(ys.z, ys.w)), zf);
     let cid = (lid * grid.y + tile.y) * grid.x + tile.x;
     let base = cid * CLUSTER_MAX_LIGHTS;
     var m = 0u;
@@ -278,8 +299,12 @@ fn clusterAssign(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_ind
     for (var c = 0u; c < n; c++) {
       let info = candInfo[c];
       if (lid < ((info >> 14u) & 31u) || lid > ((info >> 19u) & 31u)) { continue; }
+      let id = info & 0x3fffu;
+      let lamp = visibleLights[id];
+      let rr = f32((lamp.packed >> 16u) & 0xffu) * 0.25;
+      let vp = vec3f(dot(params.viewX.xyz, lamp.pos), dot(params.viewY.xyz, lamp.pos), -dot(params.viewZ.xyz, lamp.pos));
+      if (boxDistSq(vp, boxLo, boxHi) > rr * rr) { continue; }
       if (m < CLUSTER_MAX_LIGHTS) {
-        let id = info & 0x3fffu;
         if ((m & 1u) == 0u) {
           word = id;
         } else {

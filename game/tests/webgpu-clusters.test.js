@@ -12,7 +12,7 @@ import {
 } from '../src/webgpu/engine/lights.js';
 import {
   COUNTER_WORDS, PARAMS_BYTES, READBACK_BYTES, WORKGROUP, clusterGrid, clusterIndex, counterStats, createPass,
-  depthSlice, packParams, sliceParams,
+  depthSlice, packParams, sliceParams, clusterBox, sphereTouchesBox,
 } from '../src/webgpu/passes/clusters.js';
 import {createShaderLib, stripComments} from '../src/webgpu/engine/shader-lib.js';
 import {createCamera} from '../src/webgpu/engine/camera.js';
@@ -410,4 +410,33 @@ test('resize reallocates the grid buffers and republishes them', async () => {
   assert.equal(after.grid.tilesX, 80);
   assert.equal(after.cells.size, 80 * 45 * 24 * 8);
   assert.ok(after.generation > before.generation);
+});
+
+test('lamp-sphere vs cluster-box test rejects far diagonal lamps the screen box let through and keeps reachable ones', () => {
+  const view = {width: 1920, height: 1080, projX: 1.732 / (16 / 9), projY: 1.732, near: 0.1, far: CLUSTER_FAR_M};
+  const [scale, bias] = sliceParams(view.near, view.far);
+  // Cluster at the centre tile, around 100 m deep.
+  const slice = depthSlice(100, [scale, bias]);
+  const box = clusterBox(30, 16, slice, view);
+  assert.ok(box.lo[2] <= 100 && box.hi[2] >= 100);
+  // A 12 m pool 40 m to the side of the line of sight at the same depth: its screen box can cover the tile, the sphere cannot.
+  assert.equal(sphereTouchesBox([40, 0, 100], 12, box), false, 'out-of-range diagonal lamp rejected');
+  assert.equal(sphereTouchesBox([40, 30, 100], 12, box), false);
+  // A lamp on the line of sight, one just beyond the slice that still reaches in, one far beyond.
+  assert.equal(sphereTouchesBox([0, 0, 100], 1, box), true, 'lamp inside');
+  assert.equal(sphereTouchesBox([0, 0, box.hi[2] + 5], 6, box), true, 'pool that reaches back into the slice');
+  assert.equal(sphereTouchesBox([0, 0, box.hi[2] + 50], 6, box), false, 'pool entirely behind');
+  // Box edge: a sphere whose centre is just outside along x touches iff the gap is within the radius.
+  const edge = box.hi[0];
+  assert.equal(sphereTouchesBox([edge + 2, 0, 100], 2.1, box), true);
+  assert.equal(sphereTouchesBox([edge + 2, 0, 100], 1.9, box), false);
+  // Last slice is open-ended, slice 0 starts at the camera.
+  assert.equal(sphereTouchesBox([0, 0, 5e5], 1, clusterBox(30, 16, 23, view)), true);
+  assert.equal(sphereTouchesBox([0, 0, 0.01], 0.1, clusterBox(30, 16, 0, view)), true);
+});
+
+test('clusterAssign applies the same sphere-vs-box test as the JS reference', async () => {
+  const wgsl = stripComments(await readShader('clusters'));
+  assert.match(wgsl, /fn boxDistSq\(/);
+  assert.match(wgsl, /boxDistSq\(vp, boxLo, boxHi\) > rr \* rr/);
 });
