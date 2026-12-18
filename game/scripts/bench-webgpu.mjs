@@ -209,6 +209,7 @@ async function runCell(view, t) {
     await page.waitForFunction(() => !window.__vtProf?.snapshot?.()?.uploadBacklog, null, { timeout: 60000 }).catch(() => {})
     cell.scene_ready_s = r2((Date.now() - started) / 1000)
     await page.evaluate(() => window.__viewer?.camera?.settle?.()).catch(() => {})
+    if (view.motion === 'follow') await page.waitForFunction(() => window.__viewer?.debug?.traffic?.transitTrips?.().some(x => x.simulated), null, { timeout: 120000 }).catch(() => { throw new Error('no simulated transit trips appeared in 120 s (is the transit simulation on in this build?)') })
     await page.waitForTimeout(o.warm * 1000)
     const vramPoll = []
     const poll = setInterval(() => { const v = vramUsedMb(); if (v != null) vramPoll.push(v) }, 1000)
