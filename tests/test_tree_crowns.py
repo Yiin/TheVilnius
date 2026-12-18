@@ -1,7 +1,11 @@
 import hashlib
 import json
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -209,6 +213,119 @@ class PagingTest(unittest.TestCase):
         self.assertEqual(query["resultOffset"], ["4000"])
         self.assertEqual(query["orderByFields"], ["OBJECTID"])
         self.assertEqual(url, tc.page_url(self.config, [25.0, 54.0, 25.1, 54.1], 4000))
+
+
+class ParallelTest(unittest.TestCase):
+    """build_crowns over a 2 x 2 chunk grid: --workers must not change a single output byte."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.lock = threading.Lock()
+        self.calls = []
+        self.config = json.loads(json.dumps(CONFIG))
+        self.config["source"]["page_size"] = 2
+        w, _, _, n = tc.chunk_bounds_lonlat(FRAME, 0, 0)
+        _, s, e, _ = tc.chunk_bounds_lonlat(FRAME, 1, 1)
+        self.config["grid"]["bbox"] = [w + 0.0001, s + 0.0001, e - 0.0001, n - 0.0001]
+
+    def fake_download(self, path, url, data, headers):
+        query = parse_qs(urlsplit(url).query)
+        west, _, _, north = (float(v) for v in query["geometry"][0].split(","))
+        x, z = FRAME.project(west, north)
+        column, row = round(x / 2000), round(z / 2000)
+        base_x, base_z = column * 2000, row * 2000
+        oid = 1000 * (column + 1) + 100 * (row + 1)
+        mine = [feature(oid + i, base_x + 100 + 300 * i, base_z + 200 + 150 * i, rusis=(207, 8, 202, 205, 3)[i])
+                for i in range(5)]
+        mine.append(feature(oid + 9, base_x + 2005, base_z + 100))  # owned by the neighbour column
+        offset = int(query["resultOffset"][0])
+        time.sleep(0.002 * ((column * 3 + row) % 4))  # make workers finish out of order
+        with self.lock:
+            self.calls.append(url)
+        path.write_text(json.dumps(dict(features=mine[offset:offset + 2], exceededTransferLimit=offset + 2 < len(mine))))
+
+    def build(self, name, workers, offline=False):
+        out = self.root / name
+        with mock.patch.object(BuildContext, "_download", staticmethod(self.fake_download)):
+            manifest = tc.build_crowns(self.root / "cache", out, config=self.config, offline=offline, roots=[],
+                                       workers=workers)
+        return manifest, out
+
+    def tree_bytes(self, out):
+        return {p.relative_to(out).as_posix(): p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file()}
+
+    def test_workers_1_and_4_write_identical_bytes(self):
+        one, out1 = self.build("w1", 1)
+        calls = len(self.calls)
+        four, out4 = self.build("w4", 4, offline=True)
+        self.assertGreater(len(one["chunks"]), 1)
+        self.assertEqual(one, four)
+        self.assertEqual(self.tree_bytes(out1), self.tree_bytes(out4))
+        self.assertEqual(len(self.calls), calls)  # the second build replayed the cache
+        self.assertEqual([(c["column"], c["row"]) for c in one["chunks"]],
+                         sorted(((c["column"], c["row"]) for c in one["chunks"]), key=lambda t: (t[1], t[0])))
+
+    def test_cold_parallel_build_matches_cold_serial_build(self):
+        self.build("w1", 1)
+        serial = self.tree_bytes(self.root / "w1")
+        self.root.joinpath("cache").rename(self.root / "cache1")
+        self.build("w8", 8)
+        self.assertEqual(serial, self.tree_bytes(self.root / "w8"))
+        pages = lambda base: sorted(p.relative_to(base).as_posix() for p in (base / "tree-crowns" / "pages").rglob("*.json"))
+        self.assertEqual(pages(self.root / "cache1"), pages(self.root / "cache"))
+
+    def test_parallel_cache_pages_are_whole_and_leave_no_temp_files(self):
+        self.build("w8", 8)
+        pages = list((self.root / "cache" / "tree-crowns" / "pages").rglob("*"))
+        files = [p for p in pages if p.is_file()]
+        self.assertTrue(files)
+        for page in files:
+            self.assertIn("features", json.loads(page.read_text()))
+        self.assertEqual([p for p in (self.root / "w8").rglob("*") if p.is_file() and p.suffix not in {".bin", ".json"}], [])
+
+    def test_atomic_write_is_whole_under_concurrent_writers(self):
+        target = self.root / "x.bin"
+        payloads = [bytes([i]) * 4096 for i in range(8)]
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda d: [tc.write_bytes_atomic(target, d) for _ in range(20)], payloads))
+        self.assertIn(target.read_bytes(), payloads)
+        self.assertEqual(list(self.root.glob("tmp*")), [])
+
+    def test_retry_backs_off_then_succeeds_and_gives_up(self):
+        attempts, waits = [], []
+
+        class Flaky:
+            def __init__(self, fails):
+                self.fails = fails
+
+            def fetch(self, key, url):
+                attempts.append(key)
+                if len(attempts) <= self.fails:
+                    raise subprocess.CalledProcessError(22, "curl")
+                return "ok"
+        self.assertEqual(tc.fetch_with_retry(Flaky(2), "k", "u", sleep=waits.append), "ok")
+        self.assertEqual(waits, [2.0, 4.0])
+        attempts.clear()
+        with self.assertRaises(subprocess.CalledProcessError):
+            tc.fetch_with_retry(Flaky(99), "k", "u", sleep=lambda s: None)
+        self.assertEqual(len(attempts), tc.RETRIES + 1)
+
+    def test_offline_miss_does_not_retry(self):
+        with mock.patch.object(tc.time, "sleep") as sleep:
+            with self.assertRaises(FileNotFoundError):
+                self.build("w4", 4, offline=True)
+        sleep.assert_not_called()
+
+    def test_workers_flag_is_parsed_and_checked(self):
+        with mock.patch.object(tc, "build_crowns", return_value=dict(crowns=0, chunks=[], bytes=0, pages=0, dropped={})) as build:
+            tc.main(["--out", str(self.root / "o"), "--workers", "3"])
+            self.assertEqual(build.call_args.kwargs["workers"], 3)
+            tc.main(["--out", str(self.root / "o")])
+            self.assertEqual(build.call_args.kwargs["workers"], tc.DEFAULT_WORKERS)
+        with self.assertRaises(SystemExit):
+            tc.main(["--out", str(self.root / "o"), "--workers", "0"])
 
 
 if __name__ == "__main__":

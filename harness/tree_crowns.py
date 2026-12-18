@@ -7,6 +7,9 @@ Pages are cached under CITY_CACHE/tree-crowns/ through BuildContext.fetch, so ev
 SHA-256 and --offline replays them without network. Each massing chunk is queried by its own lon/lat envelope.
 A crown belongs to the chunk that holds its centroid, so a crown on a border is kept once.
 
+Chunks are fetched and encoded by --workers threads (default 8). Each chunk's pages stay sequential, because a page
+offset depends on the page before it. Results merge in sorted chunk order, so output bytes do not depend on --workers.
+
 Chunk file: 16-byte header, then `count` records of 16 bytes, sorted by (125 m cull cell row, column, OBJECTID).
 Header   `<4sHHhhI`: magic "VCRN", version, record size (16), chunk column, chunk row, count.
 Record   `<HHHBBBBHHH`: x, z as u16 decimetres from the chunk centre + 32768 (x east, z south), y base u16 dm
@@ -21,8 +24,12 @@ import json
 import math
 import os
 import struct
+import subprocess
 import sys
+import tempfile
+import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -35,6 +42,9 @@ HEADER = struct.Struct("<4sHHhhI")
 RECORD = struct.Struct("<HHHBBBBHHH")
 BIAS = 32768
 GROUND_UNRESOLVED, PROTECTED, LINKED, HEIGHT_DEFAULTED, SPECIES_FALLBACK = 1, 2, 4, 8, 16
+
+DEFAULT_WORKERS = 8
+RETRIES, BACKOFF_S = 4, 2.0
 
 assert RECORD.size == 16 and HEADER.size == 16
 
@@ -218,13 +228,24 @@ def page_url(config, bounds, offset):
     return f"{source['url']}/query?{urlencode(query)}"
 
 
+def fetch_with_retry(context, key, url, sleep=time.sleep):
+    """context.fetch with exponential backoff on network failures. Offline misses and bad content do not retry."""
+    for attempt in range(RETRIES + 1):
+        try:
+            return context.fetch(key, url)
+        except (subprocess.CalledProcessError, ConnectionError, TimeoutError) as error:
+            if attempt == RETRIES:
+                raise
+            sleep(BACKOFF_S * 2 ** attempt)
+
+
 def fetch_chunk_features(context, config, column, row):
     """All cached-or-fetched features whose envelope meets the chunk, deduplicated by OBJECTID."""
     bounds = chunk_bounds_lonlat(frame_of(config), column, row)
     seen, features, offset = set(), [], 0
     while True:
         key = f"tree-crowns/pages/c{column}_r{row}/o{offset}.json"
-        page = json.loads(context.fetch(key, page_url(config, bounds, offset)).read_text(encoding="utf-8"))
+        page = json.loads(fetch_with_retry(context, key, page_url(config, bounds, offset)).read_text(encoding="utf-8"))
         if "error" in page:
             raise ValueError(f"Medziu_lajos error on chunk {column},{row}: {page['error']}")
         if "features" not in page:
@@ -255,7 +276,18 @@ def district_polygon(context, config, name):
 
 # ------------------------------------------------------------------------------------------------ build
 
-def build_crowns(cache, out, *, config=None, district=None, bbox=None, offline=False, roots=None):
+def write_bytes_atomic(path, data):
+    """Write through a temp file in the same directory, then rename, so a reader never sees half a file."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        stream.write(data)
+    try:
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def build_crowns(cache, out, *, config=None, district=None, bbox=None, offline=False, roots=None, workers=DEFAULT_WORKERS):
     """Page, filter and write chunks; return the manifest dict. `bbox` is lon/lat [w, s, e, n]."""
     config = config or load_config()
     context = BuildContext({"id": "tree-crowns"}, cache, offline=offline, roots=roots)
@@ -271,9 +303,10 @@ def build_crowns(cache, out, *, config=None, district=None, bbox=None, offline=F
     if polygon is not None:
         from shapely import prepared as prep
         prepared = prep.prep(polygon)
-    rows, species, dropped, total, total_bytes = [], {}, {}, 0, 0
-    for column, row in chunks:
-        owned, seen_at = [], set()
+    def build_chunk(cell):
+        """Fetch, filter and write one chunk; return (row or None, species counts, dropped counts)."""
+        column, row = cell
+        owned, seen_at, species, dropped = [], set(), {}, {}
         for feature in fetch_chunk_features(context, config, column, row):
             crown, reason = parse_feature(feature, frame, config, table)
             if crown is None:
@@ -294,13 +327,24 @@ def build_crowns(cache, out, *, config=None, district=None, bbox=None, offline=F
             owned.append(crown)
             species[crown["archetype"]] = species.get(crown["archetype"], 0) + 1
         if not owned:
-            continue
+            return None, species, dropped
         data = encode_chunk(owned, column, row, config)
         name = f"crowns_{column}_{row}.bin"
-        (out / "chunks" / name).write_bytes(data)
-        rows.append(dict(column=column, row=row, file=f"chunks/{name}", count=len(owned), bytes=len(data),
-                         sha256=hashlib.sha256(data).hexdigest()))
-        total, total_bytes = total + len(owned), total_bytes + len(data)
+        write_bytes_atomic(out / "chunks" / name, data)
+        return dict(column=column, row=row, file=f"chunks/{name}", count=len(owned), bytes=len(data),
+                    sha256=hashlib.sha256(data).hexdigest()), species, dropped
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        results = list(pool.map(build_chunk, chunks))  # map keeps the sorted chunk order whatever finishes first
+    rows, species, dropped, total, total_bytes = [], {}, {}, 0, 0
+    for row, chunk_species, chunk_dropped in results:
+        for key, n in chunk_species.items():
+            species[key] = species.get(key, 0) + n
+        for key, n in chunk_dropped.items():
+            dropped[key] = dropped.get(key, 0) + n
+        if row:
+            rows.append(row)
+            total, total_bytes = total + row["count"], total_bytes + row["bytes"]
     receipts = sorted((k, v["sha256"]) for k, v in context.records.items() if k.startswith("tree-crowns/pages/"))
     manifest = dict(
         version=VERSION, kind="tree-crowns", record_bytes=RECORD.size, header_bytes=HEADER.size,
@@ -320,13 +364,16 @@ def main(argv=None):
     parser.add_argument("--config", default=str(CONFIG))
     parser.add_argument("--district", help="Municipal district name, e.g. senamiestis. Default: the whole city.")
     parser.add_argument("--bbox", help="West,south,east,north in lon/lat. Default: the config bbox.")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Chunks fetched at once (default 8).")
     parser.add_argument("--offline", action="store_true", help="Replay cached pages only.")
     args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error("--workers needs 1 or more.")
     bbox = [float(v) for v in args.bbox.split(",")] if args.bbox else None
     if bbox is not None and len(bbox) != 4:
         parser.error("--bbox needs four numbers.")
     manifest = build_crowns(args.cache, args.out, config=load_config(args.config), district=args.district,
-                            bbox=bbox, offline=args.offline)
+                            bbox=bbox, offline=args.offline, workers=args.workers)
     print(f"crowns={manifest['crowns']} chunks={len(manifest['chunks'])} bytes={manifest['bytes']} "
           f"pages={manifest['pages']} dropped={manifest['dropped']}")
     return 0
