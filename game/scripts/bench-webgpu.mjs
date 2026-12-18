@@ -4,13 +4,22 @@
 //   node --preserve-symlinks --preserve-symlinks-main game/scripts/bench-webgpu.mjs --url https://vilnius.yiin.dev \
 //     --suite fast|tour21|trolleybus|all --renderer webgl|webgpu --out <dir> [--gate laptop|5090] \
 //     [--times 14:30,19:45,22:20] [--seconds 30] [--warm 5] [--only id,id] [--chrome <path>] [--vsync]
+//     [--launch hypruse|headless] [--cdp <url>] [--workspace 99] [--port 9333]
 //
 // Run it on a leased GPU host (dev-hosts pick --gpu). It needs only node and playwright-core. It exits 1 when
 // software rendering is detected, a view fails, a WebGPU run falls back, or a --gate bar is missed.
+// Browser modes. Headless Chrome on Linux only ever gets the SwiftShader WebGPU adapter (see WEBGPU-RECIPE.md), so:
+//   --launch hypruse  (default for --renderer webgpu): headed Chrome on Hyprland workspace --workspace (99), silent,
+//                     driven over CDP. Needs hypruse and a Wayland session (XDG_RUNTIME_DIR defaults to /run/user/<uid>).
+//                     The window and its temp profile are removed on exit, error and SIGINT/SIGTERM.
+//   --cdp <url>       attach to a browser that already runs with --remote-debugging-port. Only the pages it opens close.
+//   --launch headless (default for --renderer webgl): fresh headless Chrome per cell, hardware WebGL via ANGLE/Vulkan.
+// A webgpu run fails unless the adapter is a real one (not isFallbackAdapter) with timestamp-query.
 // Without window.__vtProf (classic WebGL) it measures rAF intervals only.
 import { chromium } from 'playwright-core'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -30,10 +39,13 @@ const SOFTWARE = /swiftshader|llvmpipe|softpipe|software|microsoft basic|basic r
 const o = {
   url: arg('url', 'https://vilnius.yiin.dev'), suite: arg('suite', 'fast'), renderer: arg('renderer', 'webgl'),
   out: arg('out', 'bench-out'), gate: arg('gate', null), seconds: +arg('seconds', 30), warm: +arg('warm', 5),
+  cdp: arg('cdp', null), workspace: arg('workspace', '99'), port: +arg('port', 9333),
   timeoutS: +arg('timeout', 240), chrome: arg('chrome', null), only: arg('only', null)?.split(',') ?? null,
 }
 if (!SUITES[o.suite]) throw new Error(`--suite must be one of ${Object.keys(SUITES).join('|')}`)
 if (!['webgl', 'webgpu'].includes(o.renderer)) throw new Error('--renderer must be webgl or webgpu')
+o.launch = o.cdp ? 'cdp' : arg('launch', o.renderer === 'webgpu' && process.platform === 'linux' ? 'hypruse' : 'headless')
+if (!['hypruse', 'headless', 'cdp'].includes(o.launch)) throw new Error('--launch must be hypruse or headless (or pass --cdp <url>)')
 if (o.gate && !GATES[o.gate]) throw new Error('--gate must be laptop or 5090')
 const timeList = arg('times', null)
 const times = timeList
@@ -103,23 +115,66 @@ const flags = ['--headless=new', '--use-angle=vulkan', '--enable-features=Vulkan
 const { width, height } = cfg.viewport
 const vramBase = vramUsedMb()
 const log = []
-let browser, ctx, page
-// A fresh browser per cell: every cell starts from the same cold state and one browser crash costs one cell.
+let browser, ctx, page, shared = null, winAddr = null, profile = null
+const sh = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', timeout: 20000, env: { ...process.env, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid()}` } })
+
+/** Headed Chrome on a hidden Hyprland workspace, or an existing CDP browser: one shared browser for the whole run. */
+async function startShared() {
+  let url = o.cdp
+  if (o.launch === 'hypruse') {
+    profile = mkdtempSync(join(tmpdir(), 'bench-webgpu-prof-'))
+    const res = sh('hypruse', ['launch', '--json', '--workspace', o.workspace, '--wait', '15', '--', o.chrome ?? 'google-chrome-stable', `--user-data-dir=${profile}`,
+      `--remote-debugging-port=${o.port}`, '--no-first-run', '--no-default-browser-check', '--enable-unsafe-webgpu', ...(has('vsync') ? [] : ['--disable-gpu-vsync', '--disable-frame-rate-limit']), 'about:blank'])
+    winAddr = JSON.parse(res.trim().split('\n').pop()).result?.address ?? null
+    url = `http://localhost:${o.port}`
+  }
+  for (let i = 0; ; i++) {
+    try { shared = await chromium.connectOverCDP(url); break } catch (e) { if (i >= 30) throw e; await new Promise(r => setTimeout(r, 500)) }
+  }
+}
+async function shutdown() {
+  const b = shared; shared = null
+  try { await page?.close() } catch {}
+  if (b) {
+    if (o.launch === 'hypruse') {
+      // Hyprland reuses window addresses, so close by address only when the clean CDP close failed.
+      try { await (await b.newBrowserCDPSession()).send('Browser.close') } catch { if (winAddr) try { sh('hypruse', ['hypr', 'close_window', winAddr]) } catch {} }
+    } else await b.close().catch(() => {})
+  } else await browser?.close().catch(() => {})
+  if (profile) { await new Promise(r => setTimeout(r, 800)); try { rmSync(profile, { recursive: true, force: true }) } catch {}; profile = null }
+}
+const exit = async code => { await shutdown(); process.exit(code) }
+for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => exit(130))
+process.on('uncaughtException', e => { console.error(e); exit(1) })
+process.on('unhandledRejection', e => { console.error(e); exit(1) })
+
+// Headless: a fresh browser per cell, so every cell starts cold and one browser crash costs one cell.
+// CDP and hypruse: one browser for the run and a fresh page per cell.
 async function open() {
-  browser = await chromium.launch({ executablePath: o.chrome ?? '/usr/bin/google-chrome-stable', headless: true, args: flags })
-  ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 })
-  page = await ctx.newPage()
+  if (o.launch === 'headless') {
+    browser = await chromium.launch({ executablePath: o.chrome ?? '/usr/bin/google-chrome-stable', headless: true, args: flags })
+    ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 })
+    page = await ctx.newPage()
+  } else {
+    if (!shared) await startShared()
+    browser = shared; ctx = shared.contexts()[0] ?? await shared.newContext()
+    page = await ctx.newPage()
+    await (await ctx.newCDPSession(page)).send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+  }
   page.on('console', m => { if (/error|warning/.test(m.type())) { log.push(m.text().slice(0, 240)); if (log.length > 30) log.shift() } })
   page.on('pageerror', e => { log.push('pageerror ' + String(e).slice(0, 240)); if (log.length > 30) log.shift() })
 }
-const close = () => browser?.close().catch(() => {})
+const close = () => (o.launch === 'headless' ? browser?.close() : page?.close())?.catch?.(() => {})
 await open()
 const chromeVersion = browser.version()
+const launchInfo = { mode: o.launch, workspace: o.launch === 'hypruse' ? o.workspace : null, cdp: o.cdp }
 
 /** Adapter facts from a blank page: the WebGL unmasked renderer and, when present, the WebGPU adapter. */
 async function probeAdapter() {
   const p = await ctx.newPage()
-  await p.goto('about:blank')
+  // about:blank has no navigator.gpu, so serve a stub page on the https origin (a secure context) without loading the game.
+  await p.route('**/__adapter-probe', r => r.fulfill({ contentType: 'text/html', body: '<!doctype html><title>probe</title>' }))
+  await p.goto(new URL('/__adapter-probe', o.url).toString())
   const info = await p.evaluate(async () => {
     const r = { webgl: null, webgpu: null }
     const gl = document.createElement('canvas').getContext('webgl2')
@@ -134,9 +189,12 @@ async function probeAdapter() {
     return r
   })
   await p.close()
-  const names = [info.webgl?.renderer, info.webgl?.vendor, info.webgpu?.description, info.webgpu?.device, info.webgpu?.vendor].filter(Boolean).join(' ')
-  info.software = !info.webgl || SOFTWARE.test(names) || !!info.webgpu?.isFallbackAdapter
+  // Only the API under test counts: headless Chrome has hardware WebGL but a SwiftShader WebGPU adapter.
+  const gpu = o.renderer === 'webgpu'
+  const names = [info.webgl?.renderer, info.webgl?.vendor, gpu && info.webgpu?.description, gpu && info.webgpu?.device, gpu && info.webgpu?.vendor].filter(Boolean).join(' ')
+  info.software = !info.webgl || SOFTWARE.test(names) || (gpu && !!info.webgpu?.isFallbackAdapter)
   if (o.renderer === 'webgpu' && !info.webgpu) info.software = true
+  if (o.renderer === 'webgpu' && info.webgpu && !info.webgpu.timestampQuery) info.noTimestampQuery = true
   return info
 }
 
@@ -144,12 +202,13 @@ const adapter = await probeAdapter()
 await close()
 console.log('adapter', JSON.stringify(adapter))
 const report = { tool: 'bench-webgpu.mjs', date: new Date().toISOString(), url: o.url, suite: o.suite, renderer: o.renderer, gate: o.gate,
-  seconds: o.seconds, warm_s: o.warm, viewport: `${width}x${height}@1`, chrome: chromeVersion, flags, adapter,
+  seconds: o.seconds, warm_s: o.warm, viewport: `${width}x${height}@1`, chrome: chromeVersion, flags, launch: launchInfo, adapter,
   gpu_name: nvidia('name'), vram_baseline_mb: vramBase, cells: [], failures: [] }
 const save = () => writeFileSync(join(o.out, 'bench.json'), JSON.stringify(report, null, 1))
-if (adapter.software) {
-  report.failures.push('software rendering detected (SwiftShader/llvmpipe or no hardware adapter); the run is invalid')
-  save(); await close(); console.error('FAIL: ' + report.failures[0]); process.exit(1)
+if (adapter.software || adapter.noTimestampQuery) {
+  report.failures.push(adapter.software ? 'software rendering detected (SwiftShader/llvmpipe or no hardware adapter); the run is invalid'
+    : 'the WebGPU adapter lacks timestamp-query; per-pass GPU timing is impossible')
+  save(); console.error('FAIL: ' + report.failures[0]); await exit(1)
 }
 
 // ---- one cell -------------------------------------------------------------------------------------------------
@@ -161,11 +220,14 @@ const sampler = async ({ motion, seconds, follow }) => {
   if (motion === 'follow') {
     const t = window.__viewer.debug.traffic, model = window.__viewer.debug.streaming.model
     const [bx, bz] = model.project(follow.near)
-    const moving = t.transitTrips().filter(x => x.mode === follow.mode && x.simulated)
+    // `simulated` is true only when the full lane network runs the trip; in the default bubble traffic mode every trip
+    // follows the timetable and transitState still gives its position, so a simulated trip is preferred, not required.
+    const moving = t.transitTrips().filter(x => x.mode === follow.mode)
       .map(x => ({ x, s: t.transitState(x.id) })).filter(v => v.s && !v.s.stopped && v.s.speed > 2)
-      .map(v => { const [px, pz] = model.project(v.s.xy); return { id: v.x.id, d: Math.hypot(px - bx, pz - bz) } }).sort((a, b) => a.d - b.d)
+      .map(v => { const [px, pz] = model.project(v.s.xy); return { id: v.x.id, sim: v.x.simulated, d: Math.hypot(px - bx, pz - bz) } })
+      .sort((a, b) => (b.sim - a.sim) || (a.d - b.d))
     if (!moving.length) return { error: 'no moving ' + follow.mode }
-    id = moving[0].id; notes = { trip: id, start_distance_m: Math.round(moving[0].d), moving_candidates: moving.length }
+    id = moving[0].id; notes = { trip: id, simulated: moving[0].sim, mode: follow.mode, start_distance_m: Math.round(moving[0].d), moving_candidates: moving.length }
   }
   const snapTimer = setInterval(() => { try { const s = window.__vtProf?.snapshot?.(); if (s) snaps.push(JSON.parse(JSON.stringify(s))) } catch {} }, 1000)
   const dir = (() => { const p = cam.pose(), dx = p.target.x - p.position[0], dz = p.target.z - p.position[2], l = Math.hypot(dx, dz) || 1; return [dx / l, dz / l] })()
@@ -197,7 +259,9 @@ async function runCell(view, t) {
   const cell = { suite: view.suite, view: view.id, label: view.label, time_id: t.id, time: t.time, motion: view.motion }
   const u = new URL(o.url)
   const set = { cam: view.cam.join(','), time: t.time, season: 'summer', hud: '0', renderer: o.renderer, survey: '0' }
-  if (view.motion === 'follow') set.perf = '1'
+  // ?season=summer on the live site loads no transit at all (transitTrips() is empty, even at 14:30), so the follow
+  // cell leaves the season at its default. ?perf=1 only shows the profile overlay; it does not touch transit.
+  if (view.motion === 'follow') { delete set.season; set.perf = '1' }
   for (const [k, v] of Object.entries(set)) u.searchParams.set(k, v)
   cell.page_url = u.toString()
   const started = Date.now()
@@ -209,7 +273,7 @@ async function runCell(view, t) {
     await page.waitForFunction(() => !window.__vtProf?.snapshot?.()?.uploadBacklog, null, { timeout: 60000 }).catch(() => {})
     cell.scene_ready_s = r2((Date.now() - started) / 1000)
     await page.evaluate(() => window.__viewer?.camera?.settle?.()).catch(() => {})
-    if (view.motion === 'follow') await page.waitForFunction(() => window.__viewer?.debug?.traffic?.transitTrips?.().some(x => x.simulated), null, { timeout: 120000 }).catch(() => { throw new Error('no simulated transit trips appeared in 120 s (is the transit simulation on in this build?)') })
+    if (view.motion === 'follow') await page.waitForFunction(mode => window.__viewer?.debug?.traffic?.transitTrips?.().some(x => x.mode === mode), view.follow.mode, { timeout: 120000 }).catch(async e => { throw new Error(`no active ${view.follow.mode} trips appeared in 120 s (check ?time= falls in service hours): ${String(e).slice(0, 100)} trips=${JSON.stringify(await page.evaluate(() => window.__viewer?.debug?.traffic?.transitTrips?.().length).catch(x => String(x).slice(0, 60)))}`) })
     await page.waitForTimeout(o.warm * 1000)
     const vramPoll = []
     const poll = setInterval(() => { const v = vramUsedMb(); if (v != null) vramPoll.push(v) }, 1000)
@@ -246,7 +310,7 @@ async function runCell(view, t) {
 function gateCell(c) {
   const bad = []
   if (c.error) return [`error: ${c.error}`]
-  if (c.fallback?.fell_back) bad.push(`fell back to ${c.fallback.backend?.backend ?? 'unknown'} (${c.fallback.backend?.reason ?? 'no reason'})`)
+  if (c.fallback?.fell_back) bad.push(c.fallback.backend ? `fell back to ${c.fallback.backend.backend} (${c.fallback.backend.reason ?? 'no reason'})` : 'the page reports no window.__vtBackend, so WebGPU use is unproven (is this build older than the WebGPU facade?)')
   const g = GATES[o.gate]
   if (!g) return bad
   const f = c.frame
@@ -301,7 +365,7 @@ report.failures.push(...report.cells.flatMap(c => c.gate_failures.map(f => `${c.
 report.pass = report.failures.length === 0
 try { await contactSheet(report.cells); report.contact_sheet = 'contact-sheet.png' } catch (e) { report.failures.push('contact sheet failed: ' + String(e).slice(0, 160)); report.pass = false }
 save()
-await close()
 console.log('summary', JSON.stringify(report.summary))
-if (!report.pass) { console.error('FAIL\n' + report.failures.join('\n')); process.exit(1) }
+if (!report.pass) { console.error('FAIL\n' + report.failures.join('\n')); await exit(1) }
 console.log('PASS')
+await exit(0)
