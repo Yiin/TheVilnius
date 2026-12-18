@@ -13,7 +13,7 @@ const BUFFER = {UNIFORM: 0x40, COPY_DST: 0x8};
 // Illuminance of the sun at the top of the atmosphere, in the units of the sky radiance (sky.wgsl).
 export const SKY_SUN_E = 4.0;
 // Warm urban skyglow at full strength: sodium and 3000 K LED light scattered back over Vilnius.
-export const SKY_GLOW_RGB = Object.freeze([0.03, 0.018, 0.0102]);
+export const SKY_GLOW_RGB = Object.freeze([0.034, 0.024, 0.017]);
 export const VILNIUS_LATITUDE = 54.687;
 // Moon when the scene has no 'Moon' light: south-south-east, 36 degrees up.
 export const DEFAULT_MOON = Object.freeze({azimuth: 160, elevation: 36});

@@ -20,9 +20,9 @@ const R_TOP = 6460.0;
 // Hillaire defaults (humid coastal-continental summer), and the ozone layer that keeps twilight blue.
 const RAYLEIGH_SCATTER = vec3f(5.802e-3, 13.558e-3, 33.1e-3);
 const RAYLEIGH_HEIGHT = 8.0;
-const MIE_SCATTER = 4.6e-3;
-const MIE_ABSORB = 0.5e-3;
-const MIE_HEIGHT = 1.4;
+const MIE_SCATTER = 3.996e-3;
+const MIE_ABSORB = 0.444e-3;
+const MIE_HEIGHT = 1.2;
 const MIE_G = 0.8;
 const OZONE_ABSORB = vec3f(0.650e-3, 1.881e-3, 0.085e-3);
 const GROUND_ALBEDO = vec3f(0.12, 0.13, 0.11);   // forests, roofs and fields seen from far away
