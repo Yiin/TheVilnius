@@ -5,6 +5,7 @@ import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {defineConfig} from 'vite';
 import {generatorHash} from './scripts/lib/generator-hash.mjs';
+import {webgpuVite} from './src/webgpu/bridge/vite-plugin.js';
 
 // __TILE_GENERATOR__: the generator version of baked HLOD parents (docs/PERFORMANCE.md 2.7), from the source of
 // the modules this viewer is built from; tile-build.js uses a bundle's baked parents only when it matches. The
@@ -110,7 +111,7 @@ export default defineConfig(({command}) => {
     resolve: {preserveSymlinks:true},
     optimizeDeps: {exclude:['three-mesh-bvh'],esbuildOptions:{preserveSymlinks:true}},
     define: build ? {__TILE_GENERATOR__: JSON.stringify(generatorHash()), __BUILD__: JSON.stringify(build)} : {},
-    plugins: [socialPages(), startPageScript(build && postcardSettings(process.env.OPENING_BOARD, process.env.VITE_DEFAULT_SCENE)), ...(build ? [{
+    plugins: [webgpuVite(), socialPages(), startPageScript(build && postcardSettings(process.env.OPENING_BOARD, process.env.VITE_DEFAULT_SCENE)), ...(build ? [{
       name: 'version-file',
       generateBundle() { this.emitFile({type: 'asset', fileName: 'version.json', source: JSON.stringify(build) + '\n'}); },
     }] : [])],
