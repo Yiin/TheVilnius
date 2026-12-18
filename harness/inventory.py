@@ -14,6 +14,7 @@ from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from .architecture_discovery import mapped_channels, read_atlas, reconcile_atlas
+from .districts import read_districts_geojson
 from .context import BuildContext, ROOT, digest, write_json
 from .inventory_osm import bridge_groups, bridge_modes, collect, names, normalized
 from .inventory_transit import transit
@@ -37,7 +38,7 @@ def build_inventory(args):
     print(f"Reading inventory sources from {context.cache}", flush=True)
     acquired = {name: context.fetch(source["key"], source["url"])
                 for name, source in config["sources"].items()}
-    district_data = json.loads(acquired["districts"].read_text())
+    district_data = read_districts_geojson(acquired["districts"])
     districts = [(f["properties"]["SENIUNIJA"], shape(f["geometry"]).buffer(0))
                  for f in district_data["features"]]
     boundary = unary_union([geometry for _, geometry in districts])

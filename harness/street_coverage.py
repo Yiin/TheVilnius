@@ -12,6 +12,7 @@ from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from .context import ROOT, BuildContext, area, digest, write_json
+from .districts import read_districts_geojson
 from .geography_osm import PATHS, ROADS
 
 
@@ -238,7 +239,7 @@ def build_coverage(args):
     for name in ("districts", "osm"):
         source = inventory["sources"][name]
         sources[name] = context.fetch(source["key"], source["url"])
-    districts = json.loads(sources["districts"].read_text())["features"]
+    districts = read_districts_geojson(sources["districts"])["features"]
     districts.sort(key=lambda feature: feature["properties"]["NR"])
     polygons = [shape(feature["geometry"]).buffer(0) for feature in districts]
     boundary = unary_union(polygons)

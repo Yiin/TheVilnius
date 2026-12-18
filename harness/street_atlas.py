@@ -16,6 +16,7 @@ from shapely import STRtree, get_parts, make_valid, prepare
 from shapely.geometry import LineString, Point, Polygon, box, shape, mapping
 from shapely.ops import unary_union
 
+from .districts import read_districts_geojson
 from .control_placement import place_controls, stack_signs
 from .detail_owners import (apply as apply_owners, kept_outlines, merge as merge_copies, resolve as resolve_owners,
                             restore as restore_uncovered, seam_counts, summary as detail_summary, uncovered)
@@ -413,7 +414,7 @@ def rebuild_traffic_network(args):
     context = BuildContext(config, args.cache, args.offline)
     inventory = json.loads(context.reference(config["inventory"]).read_text())
     paths = {k: context.fetch(v["key"], v["url"]) for k, v in inventory["sources"].items()}
-    districts = json.loads(paths["districts"].read_text())["features"]
+    districts = read_districts_geojson(paths["districts"])["features"]
     boundary = municipal_boundary(shape(f["geometry"]) for f in districts)
     atlas, _, _, _ = city_streets(context, boundary, paths)
     with osmium.io.Reader(str(paths["osm"])) as reader:
@@ -478,7 +479,7 @@ def _build_atlas(context, args):
     inventory = json.loads(context.reference(config["inventory"]).read_text())
     sources = inventory["sources"]
     paths = {k: context.fetch(v["key"], v["url"]) for k, v in sources.items()}
-    districts = json.loads(paths["districts"].read_text())["features"]
+    districts = read_districts_geojson(paths["districts"])["features"]
     regions = [(f["properties"], shape(f["geometry"]).buffer(0)) for f in districts]
     boundary = municipal_boundary(p for _, p in regions)
     if not box(*config["bbox"]).covers(boundary):

@@ -19,9 +19,9 @@
   ],
   "sources": {
     "districts": {
-      "key": "inventory-vilnius/districts.geojson",
-      "url": "https://zemelapiai.vplanas.lt/arcgis/rest/services/Open_Data/Vilniaus_miesto_ribos/MapServer/1/query?where=1%3D1&outFields=SENIUNIJA%2CNR&outSR=4326&f=geojson",
-      "terms": "Municipal Open_Data map service. Original publisher does not state a license in layer metadata."
+      "key": "inventory-vilnius/districts-seniunijos.geojson",
+      "url": "https://opencity.idvilnius.lt/gis/rest/services/Miesto_valdymas/Seniunijos_public/MapServer/1/query?where=1%3D1&outFields=SENIUNIJA&outSR=4326&f=geojson",
+      "terms": "Municipal Miesto_valdymas map service (Seniūnijų ribos). Original publisher does not state a license in layer metadata."
     },
     "osm": {
       "key": "inventory-vilnius/lithuania.osm.pbf",

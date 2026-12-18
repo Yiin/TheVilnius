@@ -12,8 +12,17 @@ import tempfile
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from .districts import reject_non_json
+
 
 ROOT = Path(__file__).resolve().parents[1]
+# A frozen file from a retired service request keeps serving builds that already hold it.
+FROZEN_SOURCES = {
+    "inventory-vilnius/districts-seniunijos.geojson": (
+        "inventory-vilnius/districts.geojson",
+        "https://zemelapiai.vplanas.lt/arcgis/rest/services/Open_Data/Vilniaus_miesto_ribos/MapServer/1/query"
+        "?where=1%3D1&outFields=SENIUNIJA%2CNR&outSR=4326&f=geojson"),
+}
 if sys.platform == "darwin":
     DEFAULT_CACHE = Path.home() / "Library/Application Support/Vilnius Tycoon/sources"
 else:
@@ -93,6 +102,10 @@ class BuildContext:
         return Path(self.config["_directory"]) / name
 
     def fetch(self, key, url, *, data=None, headers=None):
+        frozen = FROZEN_SOURCES.get(key)
+        if frozen and any((base / ".receipts" / (frozen[0] + ".json")).is_file() and (base / frozen[0]).is_file()
+                          for base in [self.cache, *self.roots]):
+            return self.fetch(*frozen)
         path = (self.cache / key).resolve()
         request = {"url": url, "request_body_sha256": hashlib.sha256(data).hexdigest() if data is not None else None}
         plain = not Path(key).is_absolute() and ".." not in Path(key).parts
@@ -173,9 +186,12 @@ class BuildContext:
                 args.extend(["--header", f"{name}: {value}"])
             if data is not None:
                 args.extend(["--data-binary", "@-"])
-            subprocess.run([*args, "--", url], input=data, check=True)
+            args[1:1] = ["--write-out", "%{content_type}"]
+            sent = subprocess.run([*args, "--", url], input=data, check=True, stdout=subprocess.PIPE, text=True)
             if temp.stat().st_size == 0:
                 raise ValueError(f"Empty download from {url}")
+            if path.suffix in {".json", ".geojson"}:
+                reject_non_json(temp, sent.stdout, url)
             temp.replace(path)
         finally:
             temp.unlink(missing_ok=True)
