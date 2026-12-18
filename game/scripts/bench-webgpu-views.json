@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "about": "Views for game/scripts/bench-webgpu.mjs. cam = lon, lat, distance m, heading deg (look direction, clockwise from north), tilt deg from vertical (the game's ?cam= format). District anchors are approximate seniunija centres (the live Seniunijos polygon service has no cached copy); they only place the camera, so refine them freely, keep the ids stable.",
+  "viewport": { "width": 1920, "height": 1080 },
+  "times": [
+    { "id": "day", "time": "14:30", "label": "Day" },
+    { "id": "golden", "time": "19:45", "label": "Golden hour" },
+    { "id": "night", "time": "22:20", "label": "Night" }
+  ],
+  "fast": [
+    { "id": "green-bridge", "label": "Green Bridge", "motion": "dolly", "cam": [25.2830, 54.6900, 160, 0, 78] },
+    { "id": "old-town-street", "label": "Old Town street", "motion": "dolly", "cam": [25.2870, 54.6820, 130, 90, 80] },
+    { "id": "lazdynai-panels", "label": "Lazdynai panel blocks", "motion": "orbit", "cam": [25.2125, 54.6870, 420, 30, 62] }
+  ],
+  "districtViews": {
+    "street": { "motion": "dolly", "distance": 140, "tilt": 80, "lookAt": [25.28735, 54.68582] },
+    "aerial": { "motion": "orbit", "distance": 1500, "heading": 200, "tilt": 55 }
+  },
+  "districts": [
+    { "nr": 1, "id": "verkiai", "name": "Verkiai", "lon": 25.2850, "lat": 54.7270 },
+    { "nr": 2, "id": "zirmunai", "name": "Žirmūnai", "lon": 25.2990, "lat": 54.7110 },
+    { "nr": 3, "id": "snipiskes", "name": "Šnipiškės", "lon": 25.2820, "lat": 54.6980 },
+    { "nr": 4, "id": "fabijoniskes", "name": "Fabijoniškės", "lon": 25.2400, "lat": 54.7370 },
+    { "nr": 5, "id": "seskine", "name": "Šeškinė", "lon": 25.2450, "lat": 54.7250 },
+    { "nr": 6, "id": "zverynas", "name": "Žvėrynas", "lon": 25.2580, "lat": 54.6945 },
+    { "nr": 7, "id": "pasilaiciai", "name": "Pašilaičiai", "lon": 25.2000, "lat": 54.7360 },
+    { "nr": 8, "id": "justiniskes", "name": "Justiniškės", "lon": 25.2170, "lat": 54.7270 },
+    { "nr": 9, "id": "virsuliskes", "name": "Viršuliškės", "lon": 25.2250, "lat": 54.7160 },
+    { "nr": 10, "id": "karoliniskes", "name": "Karoliniškės", "lon": 25.2230, "lat": 54.7005 },
+    { "nr": 11, "id": "lazdynai", "name": "Lazdynai", "lon": 25.2110, "lat": 54.6870 },
+    { "nr": 12, "id": "pilaite", "name": "Pilaitė", "lon": 25.1780, "lat": 54.6990 },
+    { "nr": 13, "id": "antakalnis", "name": "Antakalnis", "lon": 25.3180, "lat": 54.7015 },
+    { "nr": 14, "id": "naujoji-vilnia", "name": "Naujoji Vilnia", "lon": 25.4150, "lat": 54.7050 },
+    { "nr": 15, "id": "rasos", "name": "Rasos", "lon": 25.3150, "lat": 54.6540 },
+    { "nr": 16, "id": "senamiestis", "name": "Senamiestis", "lon": 25.2870, "lat": 54.6830 },
+    { "nr": 17, "id": "naujamiestis", "name": "Naujamiestis", "lon": 25.2760, "lat": 54.6770 },
+    { "nr": 18, "id": "vilkpede", "name": "Vilkpėdė", "lon": 25.2600, "lat": 54.6560 },
+    { "nr": 19, "id": "naujininkai", "name": "Naujininkai", "lon": 25.2900, "lat": 54.6580 },
+    { "nr": 20, "id": "paneriai", "name": "Paneriai", "lon": 25.1950, "lat": 54.6160 },
+    { "nr": 21, "id": "grigiskes", "name": "Grigiškės", "lon": 25.0750, "lat": 54.6650 }
+  ],
+  "follow": {
+    "id": "trolleybus-green-bridge",
+    "label": "Trolleybus follow",
+    "mode": "trolleybus",
+    "near": [25.2830, 54.6900],
+    "startCam": [25.2830, 54.6900, 500, 0, 60],
+    "distance": 70,
+    "tilt": 68
+  }
+}
