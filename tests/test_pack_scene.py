@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
-from pack_scene import LIMIT, pack_scene  # noqa: E402
+from pack_scene import LIMIT, pack_render_assets, pack_scene  # noqa: E402
+from harness import render_assets  # noqa: E402
 
 
 class PackSceneTest(unittest.TestCase):
@@ -214,9 +215,6 @@ class PackSceneTest(unittest.TestCase):
                 pack_scene(source, target)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class NearGroundPackTest(unittest.TestCase):
     def _bundle(self, root, base="base-0123456789abcdef.json"):
@@ -260,3 +258,96 @@ class NearGroundPackTest(unittest.TestCase):
             source, _, _ = self._bundle(Path(temp), base="base-ffffffffffffffff.json")
             with self.assertRaises(ValueError):
                 pack_scene(source, Path(temp) / "out.zip")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class PackRenderAssetsTest(unittest.TestCase):
+    """harness/render_assets.write_index builds the closure from the kind manifests; pack_render_assets packs it."""
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.out = Path(self.temp.name) / "render-assets"
+        blobs = {"materials/surface_albedo.ktx2": b"ktx2", "crowns/chunks/c-0-0.bin": b"VCRN",
+                 "trees/pine.v0.lod0.bin": b"lod0", "trees/pine.atlas.png": b"png",
+                 "roofs/roofs/leaf-0001-abcd.bin": b"VRFS", "skyvis/skyvis-0-0-abcd.bin": b"\x00" * 16}
+        for key, data in blobs.items():
+            (self.out / key).parent.mkdir(parents=True, exist_ok=True)
+            (self.out / key).write_bytes(data)
+        entry = lambda key: {"bytes": len(blobs[key]), "sha256": sha(blobs[key])}
+        manifests = {
+            "materials/pack.json": {"version": 1, "ktx": "4.4.2", "arrays": {"surface_albedo": entry("materials/surface_albedo.ktx2")}},
+            "crowns/manifest.json": {"district": None, "crowns": 1, "chunks": [dict(entry("crowns/chunks/c-0-0.bin"), file="chunks/c-0-0.bin")]},
+            "trees/manifest.json": {"archetypes": {"0": {"atlas": dict(entry("trees/pine.atlas.png"), path="pine.atlas.png"),
+                                                         "variants": [{"lod": {"lod0": dict(entry("trees/pine.v0.lod0.bin"), path="pine.v0.lod0.bin")}}]}}},
+            "roofs/roofs-index.json": {"leaves": 1, "match_rate": 0.9, "items": [dict(entry("roofs/roofs/leaf-0001-abcd.bin"), key="roofs/leaf-0001-abcd.bin")]},
+            "skyvis/index.json": {"width": 2, "items": [dict(entry("skyvis/skyvis-0-0-abcd.bin"), key="0,0", file="skyvis-0-0-abcd.bin")]},
+        }
+        for key, value in manifests.items():
+            (self.out / key).write_text(json.dumps(value))
+        (self.out / "skyvis" / "skyvis-9-9-stale.bin").write_bytes(b"stale")  # left by an older run, named by nothing
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_index_lists_every_manifest_file_once_and_the_pack_holds_exactly_that_closure(self):
+        index = render_assets.write_index(self.out)
+        self.assertEqual(list(index["kinds"]), ["materials", "crowns", "trees", "roofs", "skyvis"])
+        self.assertEqual(index["kinds"]["roofs"]["match_rate"], 0.9)
+        self.assertEqual(index["totals"]["files"], 11)
+        target = self.out.parent / "pack.zip"
+        pack_render_assets(self.out, target)
+        with ZipFile(target) as archive:
+            names = archive.namelist()
+            self.assertEqual(names, ["index.json", *sorted(i["key"] for i in index["items"])])
+            for item in index["items"]:
+                self.assertEqual(sha(archive.read(item["key"])), item["sha256"])
+            self.assertEqual(archive.getinfo("trees/pine.v0.lod0.bin").compress_type, 0)  # binaries stay stored
+        self.assertNotIn("skyvis/skyvis-9-9-stale.bin", names)
+        first = target.read_bytes()
+        render_assets.write_index(self.out)
+        pack_render_assets(self.out, target)
+        self.assertEqual(target.read_bytes(), first)  # deterministic
+
+    def test_write_index_refuses_a_file_that_differs_from_its_manifest(self):
+        (self.out / "crowns/chunks/c-0-0.bin").write_bytes(b"VCRX")
+        with self.assertRaisesRegex(render_assets.RenderAssetsError, "crowns/chunks/c-0-0.bin"):
+            render_assets.write_index(self.out)
+        (self.out / "crowns/chunks/c-0-0.bin").unlink()
+        with self.assertRaisesRegex(render_assets.RenderAssetsError, "missing"):
+            render_assets.write_index(self.out)
+
+    def test_a_damaged_missing_or_oversize_item_stops_the_pack_and_keeps_the_old_archive(self):
+        render_assets.write_index(self.out)
+        target = self.out.parent / "pack.zip"
+        target.write_bytes(b"old archive")
+        (self.out / "skyvis/skyvis-0-0-abcd.bin").write_bytes(b"\x01" * 16)
+        with self.assertRaisesRegex(ValueError, "mismatch: skyvis/skyvis-0-0-abcd.bin"):
+            pack_render_assets(self.out, target)
+        (self.out / "skyvis/skyvis-0-0-abcd.bin").unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            pack_render_assets(self.out, target)
+        self.assertEqual(target.read_bytes(), b"old archive")
+        big = b"x" * (LIMIT + 1)
+        (self.out / "skyvis/skyvis-0-0-abcd.bin").write_bytes(big)
+        index = json.loads((self.out / "index.json").read_text())
+        for item in index["items"]:
+            if item["key"] == "skyvis/skyvis-0-0-abcd.bin":
+                item.update(bytes=len(big), sha256=sha(big))
+        index["totals"]["bytes"] = sum(i["bytes"] for i in index["items"])
+        (self.out / "index.json").write_text(json.dumps(index))
+        with self.assertRaisesRegex(ValueError, "25 MiB"):
+            pack_render_assets(self.out, target)
+
+    def test_a_missing_or_foreign_index_is_refused(self):
+        with self.assertRaises(FileNotFoundError):
+            pack_render_assets(self.out, self.out.parent / "pack.zip")
+        (self.out / "index.json").write_text(json.dumps({"version": 3, "kind": "city-tiles", "tiles": []}))
+        with self.assertRaisesRegex(ValueError, "render-assets index"):
+            pack_render_assets(self.out, self.out.parent / "pack.zip")
+
+
+if __name__ == "__main__":
+    unittest.main()

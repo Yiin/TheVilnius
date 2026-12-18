@@ -87,5 +87,88 @@ class SceneAssetsTest(unittest.TestCase):
         self.assertEqual(one, two)
 
 
+def render_pack(folder, files):
+    """A render-assets folder with index.json naming `files` ({key: bytes}); the first key per kind is its manifest."""
+    items, kinds = [], {}
+    for key, data in files.items():
+        path = folder / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        items.append({"key": key, "kind": key.split("/")[0], "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        kinds.setdefault(key.split("/")[0], {"manifest": key})
+    index = {"version": 1, "kind": "render-assets", "kinds": kinds, "items": items,
+             "totals": {"files": len(items), "bytes": sum(i["bytes"] for i in items)}}
+    (folder / "index.json").write_text(json.dumps(index))
+    return index
+
+
+class RenderAssetsClosureTest(unittest.TestCase):
+    FILES = {"skyvis/index.json": b"{}", "skyvis/skyvis-0-0-aaaa.bin": b"page", "trees/manifest.json": b"{}",
+             "trees/pine.lod0.bin": b"mesh"}
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.folder = Path(self.temp.name) / "render-assets"
+        self.index = render_pack(self.folder, self.FILES)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def rewrite(self, change):
+        index = json.loads((self.folder / "index.json").read_text())
+        change(index)
+        (self.folder / "index.json").write_text(json.dumps(index))
+
+    def test_a_whole_pack_passes_and_the_cli_prints_the_index_hash(self):
+        self.assertEqual(scene_assets.check_render_assets(self.folder)["totals"], {"files": 4, "bytes": 12})
+        self.assertEqual(scene_assets.main(["check-render-assets", str(self.folder)]), 0)
+
+    def test_a_flipped_byte_a_short_file_or_a_missing_file_fails(self):
+        (self.folder / "trees/pine.lod0.bin").write_bytes(b"mesH")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            scene_assets.check_render_assets(self.folder)
+        (self.folder / "trees/pine.lod0.bin").write_bytes(b"me")
+        with self.assertRaisesRegex(ValueError, "bytes"):
+            scene_assets.check_render_assets(self.folder)
+        (self.folder / "trees/pine.lod0.bin").unlink()
+        with self.assertRaises(FileNotFoundError):
+            scene_assets.check_render_assets(self.folder)
+        self.assertEqual(scene_assets.main(["check-render-assets", str(self.folder)]), 1)
+
+    def test_keys_that_escape_repeat_or_skip_a_kind_are_refused(self):
+        for bad in ("../outside.bin", "/abs/x.bin", "skyvis/../../x.bin", "roofs/x.bin", "index.json", "skyvis\\x.bin"):
+            self.rewrite(lambda index: index["items"][1].update(key=bad))
+            with self.assertRaisesRegex(ValueError, "Unexpected render-assets key"):
+                scene_assets.check_render_assets(self.folder)
+        self.rewrite(lambda index: index["items"][1].update(key="skyvis/index.json"))
+        with self.assertRaisesRegex(ValueError, "twice"):
+            scene_assets.check_render_assets(self.folder)
+
+    def test_a_broken_index_is_refused(self):
+        changes = [lambda i: i.update(version=2), lambda i: i.update(kind="city-tiles"),
+                   lambda i: i["items"][1].update(sha256="ABC"), lambda i: i["items"][1].update(bytes=-1),
+                   lambda i: i["totals"].update(bytes=1), lambda i: i["kinds"]["trees"].update(manifest="trees/x.json")]
+        for change in changes:
+            render_pack(self.folder, self.FILES)
+            self.rewrite(change)
+            with self.assertRaises(ValueError):
+                scene_assets.check_render_assets(self.folder)
+
+    def test_fetch_checks_the_closure_of_an_unpacked_render_assets_archive(self):
+        root = Path(self.temp.name)
+        store, lock = root / "store", root / "scene.lock.json"
+        store.mkdir()
+        lock.write_text(json.dumps({"version": 1, "release": None, "source": None, "assets": []}))
+        files = {k: (self.folder / k).read_bytes() for k in [*self.FILES, "index.json"]}
+        scene_assets.lock_archive(make_zip(store / "render-assets.zip", files), "generated/render-assets", None, lock)
+        scene_assets.fetch(str(store), root / "dist", None, lock)
+        self.assertEqual((root / "dist/generated/render-assets/trees/pine.lod0.bin").read_bytes(), b"mesh")
+        # An archive whose own hash is locked but whose item is damaged still stops the deploy.
+        files["skyvis/skyvis-0-0-aaaa.bin"] = b"PAGE"
+        scene_assets.lock_archive(make_zip(store / "render-assets.zip", files), "generated/render-assets", None, lock)
+        with self.assertRaisesRegex(ValueError, "skyvis/skyvis-0-0-aaaa.bin"):
+            scene_assets.fetch(str(store), root / "dist2", None, lock)
+
+
 if __name__ == "__main__":
     unittest.main()

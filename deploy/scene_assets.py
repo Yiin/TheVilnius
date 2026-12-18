@@ -13,12 +13,17 @@ size and hash, and unpacks it; any mismatch or missing archive stops the deploy 
       a local directory          <dir>/<name>
   python3 deploy/scene_assets.py verify <archive.zip> [--name <name>]   check one archive against its lock entry
   python3 deploy/scene_assets.py pack-folder <folder> <archive.zip>      a deterministic archive of a folder (massing)
+  python3 deploy/scene_assets.py check-render-assets <folder>            check every file render-assets/index.json names
+
+A render-assets folder (harness/render_assets.py) carries index.json: every item with its key, bytes and SHA-256.
+fetch checks that closure after unpacking, so a missing or damaged item stops the deploy too.
 """
 
 import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -53,6 +58,50 @@ def read_lock(path=LOCK):
         if len(entry["sha256"]) != 64 or entry["name"] != f"{Path(entry['name']).stem.rsplit('-', 1)[0]}-{entry['sha256'][:16]}.zip":
             raise ValueError(f"Archive name does not carry its hash: {entry['name']}")
     return lock
+
+
+def render_asset_items(folder):
+    """Read folder/index.json of a render-assets pack and check its shape. Returns (index, raw bytes).
+
+    Each item key must be a plain relative path under one of the index's kinds, listed once, with a byte count and a
+    lowercase SHA-256. Files themselves are not read here."""
+    raw = (Path(folder) / "index.json").read_bytes()
+    index = json.loads(raw)
+    if index.get("version") != 1 or index.get("kind") != "render-assets" or not isinstance(index.get("items"), list):
+        raise ValueError(f"Not a version 1 render-assets index: {Path(folder) / 'index.json'}")
+    kinds, seen = index.get("kinds") or {}, set()
+    for item in index["items"]:
+        key = item.get("key", "")
+        parts = PurePosixPath(key).parts
+        if (not re.fullmatch(r"[A-Za-z0-9._/-]+", key) or key.startswith("/") or ".." in parts or len(parts) < 2
+                or parts[0] not in kinds or key == "index.json"):
+            raise ValueError(f"Unexpected render-assets key: {key!r}")
+        if key in seen:
+            raise ValueError(f"Render-assets key listed twice: {key}")
+        seen.add(key)
+        if not isinstance(item.get("bytes"), int) or item["bytes"] < 0 or not re.fullmatch(r"[a-f0-9]{64}", item.get("sha256", "")):
+            raise ValueError(f"Render-assets item without a byte count or SHA-256: {key}")
+    for kind, summary in kinds.items():
+        if summary.get("manifest") not in seen:
+            raise ValueError(f"The render-assets index does not list the {kind} manifest")
+    totals = index.get("totals", {})
+    if totals.get("files") != len(seen) or totals.get("bytes") != sum(i["bytes"] for i in index["items"]):
+        raise ValueError("The render-assets index totals do not match its items")
+    return index, raw
+
+
+def check_render_assets(folder):
+    """Check every file the render-assets index in `folder` names: present, byte count and SHA-256. Returns the index."""
+    index, _ = render_asset_items(folder)
+    for item in index["items"]:
+        path = Path(folder) / item["key"]
+        if not path.is_file():
+            raise FileNotFoundError(f"Render-assets item missing: {item['key']}")
+        if path.stat().st_size != item["bytes"]:
+            raise ValueError(f"Render-assets item {item['key']}: {path.stat().st_size} bytes, the index says {item['bytes']}")
+        if sha256_of(path) != item["sha256"]:
+            raise ValueError(f"Render-assets item {item['key']}: SHA-256 does not match the index")
+    return index
 
 
 def write_lock(lock, path=LOCK):
@@ -139,8 +188,12 @@ def fetch(source=None, dest=ROOT / "game" / "dist", cache=None, lock_path=LOCK):
             if cache:
                 Path(cache).mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(archive, Path(cache) / entry["name"])
-            unpack(archive, Path(dest) / entry["target"])
-            print(f"{entry['name']}: {entry['bytes']} bytes, SHA-256 verified, unpacked into {entry['target']}")
+            folder = Path(dest) / entry["target"]
+            unpack(archive, folder)
+            closure = ""
+            if PurePosixPath(entry["target"]).name == "render-assets":
+                closure = f", {len(check_render_assets(folder)['items'])} render-assets items verified"
+            print(f"{entry['name']}: {entry['bytes']} bytes, SHA-256 verified{closure}, unpacked into {entry['target']}")
 
 
 def pack_folder(folder, archive):
@@ -172,6 +225,8 @@ def main(argv=None):
     folder = commands.add_parser("pack-folder")
     folder.add_argument("folder", type=Path)
     folder.add_argument("archive", type=Path)
+    closure = commands.add_parser("check-render-assets")
+    closure.add_argument("folder", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("archive", type=Path)
     check.add_argument("--name")
@@ -183,6 +238,10 @@ def main(argv=None):
             print(f"Locked {named.name} ({entry['bytes']} bytes) for {entry['target']}")
         elif args.command == "pack-folder":
             print(f"Packed {pack_folder(args.folder, args.archive)}")
+        elif args.command == "check-render-assets":
+            index = check_render_assets(args.folder)
+            print(f"{args.folder}: {index['totals']['files']} render-assets items, {index['totals']['bytes']} bytes, "
+                  f"all match index.json (sha256 {sha256_of(args.folder / 'index.json')})")
         elif args.command == "fetch":
             fetch(args.source, args.dest, args.cache, args.lock)
         else:

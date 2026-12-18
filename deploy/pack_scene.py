@@ -1,4 +1,4 @@
-"""Package only the files reachable from one version 3 scene manifest."""
+"""Package only the files reachable from one version 3 scene manifest, or from one render-assets index."""
 
 import argparse
 import hashlib
@@ -6,7 +6,9 @@ import json
 import re
 import tempfile
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
+
+from scene_assets import render_asset_items
 
 LIMIT = 25 * 1024**2  # Cloudflare asset size limit
 
@@ -173,20 +175,59 @@ def pack_scene(source, target, *, transit_crossings=None, transit_bays=None, tra
     print(f"Packaged {len(names) + 1} scene files into {target}")
 
 
+def pack_render_assets(source, target):
+    """Package exactly the files source/index.json names (harness/render_assets.py), each checked for byte count and
+    SHA-256 as it is read. Deterministic: sorted names, fixed times and modes, JSON deflated, binaries stored so the
+    unpacked files keep byte ranges. Any missing, damaged or oversize item stops the pack and leaves `target` alone.
+    Returns the index."""
+    source, target = Path(source), Path(target)
+    index, raw = render_asset_items(source)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        candidate = Path(temp) / "render-assets.zip"
+        with ZipFile(candidate, "w") as archive:
+            for item in [{"key": "index.json"}, *sorted(index["items"], key=lambda i: i["key"])]:
+                path = source / item["key"]
+                if item["key"] == "index.json":
+                    data = raw
+                elif not path.is_file():
+                    raise ValueError(f"Render-assets item missing: {item['key']}")
+                else:
+                    data = path.read_bytes()
+                    if len(data) != item["bytes"] or hashlib.sha256(data).hexdigest() != item["sha256"]:
+                        raise ValueError(f"Render-assets size or hash mismatch: {item['key']}")
+                if len(data) > LIMIT:
+                    raise ValueError(f"Asset exceeds the Cloudflare 25 MiB limit: {item['key']}")
+                entry = ZipInfo(item["key"])
+                entry.external_attr = 0o100644 << 16
+                text = item["key"].endswith(".json")
+                archive.writestr(entry, data, compress_type=ZIP_DEFLATED if text else ZIP_STORED,
+                                 compresslevel=6 if text else None)
+        candidate.replace(target)
+    print(f"Packaged {len(index['items']) + 1} render-assets files ({index['totals']['bytes']} bytes) into {target}")
+    return index
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path)
     parser.add_argument("--lock", type=Path, help="record the archive in this scene lock (deploy/scene.lock.json)")
-    parser.add_argument("--lock-target", default="generated/vilnius-tiles", help="folder of game/dist it unpacks into")
+    parser.add_argument("--lock-target", help="folder of game/dist it unpacks into (default generated/vilnius-tiles, "
+                        "or generated/render-assets with --render-assets)")
+    parser.add_argument("--render-assets", action="store_true", help="source is a render-assets folder with index.json")
     parser.add_argument("--release", help="release that will carry the archive")
     parser.add_argument("--transit-crossings", type=Path, help="derived at-grade transit conflicts for this network and timetable")
     parser.add_argument("--transit-bays", type=Path, help="certified side stands derived from road widths")
     parser.add_argument("--transit-joins", type=Path, help="estimated routes between consecutive trips")
     args = parser.parse_args()
-    pack_scene(args.source, args.target, transit_crossings=args.transit_crossings,
-               transit_bays=args.transit_bays, transit_joins=args.transit_joins)
+    if args.render_assets:
+        pack_render_assets(args.source, args.target)
+    else:
+        pack_scene(args.source, args.target, transit_crossings=args.transit_crossings,
+                   transit_bays=args.transit_bays, transit_joins=args.transit_joins)
     if args.lock:
         from scene_assets import lock_archive
-        entry, named = lock_archive(args.target, args.lock_target, args.release, args.lock)
+        target = args.lock_target or ("generated/render-assets" if args.render_assets else "generated/vilnius-tiles")
+        entry, named = lock_archive(args.target, target, args.release, args.lock)
         print(f"Locked {named.name} ({entry['bytes']} bytes, sha256 {entry['sha256'][:16]}…) for {entry['target']}")
