@@ -1,0 +1,177 @@
+{
+  "version": 1,
+  "source": {
+    "name": "Vilnius municipal physical buildings 3D (Pastatai_3D, I3S 1.10 3DObject, EPSG:4326)",
+    "layer_url": "https://opencity.idvilnius.lt/server/rest/services/Hosted/Pastatai_3D/SceneServer/layers/0",
+    "license": "© Vilnius City Municipality and ID Vilnius. Public scene service. Licence text not on the service; the city portal grants CC BY 4.0 to portal datasets.",
+    "i3s_version": "1.10",
+    "geometry_buffer": 0,
+    "fields": {
+      "object_id": "OBJECTID",
+      "gml_id": "gml_id",
+      "global_id": "GlobalID",
+      "roof_min_z": "geom_roof_min_z",
+      "roof_max_z": "geom_roof_max_z",
+      "height": "geom_height",
+      "wall": "sienos",
+      "roof_cover": "stogo_danga",
+      "roof_structure": "stogo_konstrukcija"
+    },
+    "concurrency": 6
+  },
+  "footprints": {
+    "name": "Tyaicoon city massing m1 outlines and building ids (docs/MASSING-FORMAT.md)",
+    "index_url": "https://vilnius.yiin.dev/generated/vilnius-massing/massing-13507b85478dd32c.json",
+    "layer": "m1"
+  },
+  "districts_url": "https://opencity.idvilnius.lt/gis/rest/services/Miesto_valdymas/Seniunijos_public/MapServer/1/query?where=1%3D1&outFields=SENIUNIJA&outSR=4326&f=geojson",
+  "crs": {
+    "match": "EPSG:3346",
+    "source": "EPSG:4326"
+  },
+  "match": {
+    "min_feature_overlap": 0.5,
+    "min_footprint_area_m2": 4,
+    "duplicate_iou": 0.95,
+    "search_pad_m": 30
+  },
+  "roof": {
+    "min_normal_up": 0.1,
+    "flat_slope_deg": 8,
+    "azimuth_bin_deg": 30,
+    "min_cluster_share": 0.05,
+    "rise_tolerance_m": 0.5
+  },
+  "elevation": {
+    "absolute_tolerance_m": 10.0,
+    "max_spread_m": 3.0,
+    "min_samples": 5
+  },
+  "roof_class": {
+    "flat": 0,
+    "gable": 1,
+    "hip": 2,
+    "shed": 3,
+    "pyramid": 4,
+    "dome": 5,
+    "mixed": 6
+  },
+  "class_default_slot": {
+    "flat": 19,
+    "pitched": 16
+  },
+  "slots": {
+    "wall": {
+      "5": [
+        "Plytos",
+        "Plytų mūras",
+        "Plytų mūras su šilumą izoliuojančiu sluoksniu",
+        "Plytų mūras su oro tarpu",
+        "Molis"
+      ],
+      "6": [
+        "Gelžbetonio plokštės"
+      ],
+      "8": [
+        "Stiklas su karkasu"
+      ],
+      "9": [
+        "Blokeliai",
+        "Gelžbetonio blokai",
+        "Gelžbetonio blokai su šilumą izoliuojančiu sluoksniu",
+        "Monolitinis betonas",
+        "Monolitinis gelžbetonis",
+        "Šlakbetonis",
+        "Betonas / blokai / šlakblokai",
+        "Betono blokeliai",
+        "Betono blokeliai su apšiltinamuoju sluoksniu",
+        "Betono blokeliai su oro tarpu",
+        "Tuštuminiai betono blokeliai su oro tarpu",
+        "Tuštuminiai betono blokeliai su apšiltinamuoju sluoksniu",
+        "Dujų silikato blokeliai",
+        "Dujų silikato blokeliai su apšiltinamuoju sluoksniu",
+        "Akmenbetonis",
+        "Akmuo",
+        "Asbestcementis su karkasu",
+        "Skiedrų-cemento plokštės"
+      ],
+      "10": [
+        "Rąstai",
+        "Medis su karkasu",
+        "Mediniai skydai su karkasu",
+        "Medinis karkasas su užpildu",
+        "Medinis karkasas be užpildo",
+        "Medinis apmūrytas",
+        "Lentos",
+        "Medis",
+        "Medienos plokštės"
+      ],
+      "11": [
+        "Metalas su karkasu",
+        "Daugiasluoksnės plokštės",
+        "Skarda",
+        "Aliuminio skarda"
+      ]
+    },
+    "roof_cover": {
+      "16": [
+        "Keramika",
+        "Molinės čerpės"
+      ],
+      "17": [
+        "Skarda varinė, aliumininė"
+      ],
+      "18": [
+        "Metalas",
+        "Skarda cinkuota",
+        "Skarda necinkuota",
+        "Juoda skarda",
+        "Aliuminio lakštai",
+        "Variuota arba cinkuota skarda"
+      ],
+      "19": [
+        "Ruberoidas",
+        "Bitumas",
+        "Ruloninė danga",
+        "Tolis",
+        "Teptinė danga bitumo pagrindu",
+        "Sintetinis kaučiukas",
+        "Poliuretanas"
+      ],
+      "20": [
+        "Asbestcementis",
+        "Beasbestis cementas",
+        "Asbocementinio šiferio lakštai",
+        "Betonas",
+        "Akmens masė"
+      ]
+    }
+  },
+  "unmapped_values": [
+    "",
+    "Nėra",
+    "Kita danga",
+    "Neapibrežta",
+    "Kitos medžiagos",
+    "Mišrios konstrukcijos",
+    "Karkasai",
+    "Plastikas",
+    "Plastikas su karkasu",
+    "Stiklas",
+    "Medinės lentelės",
+    "Skiedros",
+    "Gontai",
+    "Nendrės",
+    "Šiaudai",
+    "Šiaudų briketai",
+    "Žolės danga",
+    "Fotoelektriniai moduliai",
+    "Tentinis audinys",
+    "Karkasinis apmūrytas"
+  ],
+  "cache": {
+    "prefix": "roofs-3d",
+    "out_dir": "roofs-3d/render-assets",
+    "rule": "Every download goes through BuildContext.fetch: one file and one SHA-256 receipt per node page, geometry and attribute column. --offline replays them and fails on a missing or changed file."
+  }
+}
