@@ -182,6 +182,8 @@ test('WGSL structs and constants match transit.js', async () => {
   assert.match(transit, new RegExp(`TRANSIT_KIND_SHIFT : u32 = ${FLAG.KIND_SHIFT}u`));
   assert.match(lines, /struct WireSegment \{\s+\/\/ 32 B/);
   assert.match(lines, /struct LineParams \{\s+\/\/ 64 B/);
+  // Pixel-space ribbon terms must interpolate linearly on screen, or near-camera segments break into dots.
+  for (const name of ['across', 'halfCore', 'cover']) assert.match(lines, new RegExp(`@interpolate\\(linear\\) ${name} :`));
 });
 
 // --- mock device --------------------------------------------------------------------------------------------

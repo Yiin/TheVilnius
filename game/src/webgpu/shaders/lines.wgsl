@@ -34,9 +34,12 @@ struct LineParams {       // 64 B, group 3 binding 0
 struct WireOut {
   @builtin(position) clip : vec4f,
   @location(0) posCam : vec3f,
-  @location(1) across : f32,        // signed distance from the centre line (px)
-  @location(2) @interpolate(flat) halfCore : f32,
-  @location(3) @interpolate(flat) cover : f32,
+  // Screen-linear, not perspective-correct: the ribbon is built in pixels, and a segment that runs from near the
+  // camera to far away has very different w at its ends. Perspective weighting would pull the zero of `across`
+  // towards the near end, so most of the ribbon would read as outside the core and the wire would break into dots.
+  @location(1) @interpolate(linear) across : f32,     // signed distance from the centre line (px)
+  @location(2) @interpolate(linear) halfCore : f32,   // varies along the segment with the projected width
+  @location(3) @interpolate(linear) cover : f32,
   @location(4) side : vec3f,        // world direction across the ribbon
   @location(5) currNj : vec4f,
   @location(6) prevNj : vec4f,
