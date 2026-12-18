@@ -6,8 +6,9 @@ import {CLASS} from '../src/webgpu/engine/lights.js';
 import {LIGHT_FLAG} from '../src/webgpu/engine/contract.js';
 import {
   createPass, buildMeshes, MESHES, VERTEX_STRIDE, VEHICLE_INST_BYTES, WIRE_SEGMENT_BYTES, LINE_PARAMS_BYTES,
-  createPoseTracker, packVehicles, instanceCount, vehicleInstances, vehicleLights, packWires, wireCoverage,
-  packLineParams, paintOf, basisOf, FLAG, KIND, WIRE_MIN_PX, WIRE_CHUNK_M, TELEPORT_M, MAX_LIT_VEHICLES,
+  createPoseTracker, packVehicles, packPoleRibbons, packPoleLineParams, instanceCount, vehicleInstances,
+  vehicleLights, packWires, wireCoverage, packLineParams, paintOf, basisOf, FLAG, KIND, WIRE_MIN_PX,
+  WIRE_CHUNK_M, TELEPORT_M, MAX_LIT_VEHICLES, POLE_RIBBON_M, POLE_RADIUS_M,
 } from '../src/webgpu/passes/transit.js';
 
 const SHADERS = new URL('../src/webgpu/shaders/', import.meta.url);
@@ -126,6 +127,8 @@ test('headlights and taillights: none by day, nearest vehicles at night, brake b
   assert.equal(head.colorClass, CLASS.headlight);
   assert.equal(tail.colorClass, CLASS.taillight);
   assert.equal(head.flags & LIGHT_FLAG.VEHICLE, LIGHT_FLAG.VEHICLE);
+  assert.equal(head.flags & LIGHT_FLAG.SPOT, LIGHT_FLAG.SPOT, 'headlight is a forward-cone spotlight');
+  assert.ok(Array.isArray(head.dir) && close(head.dir[0], 1), 'headlight aims along vehicle forward axis');
   assert.ok(head.position[0] > 10 + 5.2, 'headlight pool ahead of the nose');
   assert.ok(tail.position[0] < 10 - 9.4 - 3.7, 'taillight behind the rear body');
   const calm = vehicleLights(t.update([bus(10)]), eye, 1).find((l) => l.id === 'transit:b1:tail').light;
@@ -275,4 +278,62 @@ test('by day no vehicle lights; with no vehicles and no wires nothing is encoded
   const before = device.log.filter((e) => e.type === 'render').length;
   pass.encode(device.encoder, frame);
   assert.equal(device.log.filter((e) => e.type === 'render').length, before);
+});
+
+test('far trolleybus poles (> POLE_RIBBON_M) render via lines.wgsl ribbons instead of 5 cm 3D meshes', async () => {
+  const t = createPoseTracker();
+  t.update([bus(0)]);
+  const tracked = t.update([bus(0.5)]);
+  // Camera 120 m away (> POLE_RIBBON_M = 30 m).
+  const farCam = cam([0, 10, 220], [0, 10, 220]);
+  const buf = new ArrayBuffer(instanceCount(tracked) * VEHICLE_INST_BYTES);
+  const packed = packVehicles(tracked, farCam, buf);
+  assert.ok(!packed.draws.some((d) => d.mesh === 'pole'), 'far poles skip 3D mesh path');
+  assert.equal(packed.poleRibbons.length, 2, 'both trolleybus poles route to ribbon segments');
+  assert.equal(packed.poleRibbons[0].radius, POLE_RADIUS_M);
+  assert.ok(close(packed.poleRibbons[0].prevDelta[0], -0.5, 1e-4), 'dynamic ribbon carries exact motion delta');
+
+  // Verify coverage at 120 m stays >= WIRE_MIN_PX with smooth physical coverage alpha.
+  const cov = wireCoverage(POLE_RADIUS_M, 120, 935);
+  assert.ok(cov.core >= WIRE_MIN_PX && cov.cover > 0.25 && cov.cover < 1);
+
+  const segBuf = new ArrayBuffer(2 * WIRE_SEGMENT_BYTES);
+  const chunkBuf = new ArrayBuffer(2 * 16);
+  assert.equal(packPoleRibbons(packed.poleRibbons, segBuf, chunkBuf), 2);
+  const poleParams = packPoleLineParams(farCam);
+  assert.equal(poleParams[12], 1, 'misc.x = 1 enables dynamic camera-relative ribbon mode in lines.wgsl');
+
+  // End-to-end pass check: far trolleybus with no static wires still encodes the ribbon render pass for its poles.
+  const {device, pass, scene} = await makePass(1);
+  scene.transit = {vehicles: [bus(0)], wires: null};
+  const frame = frameAt(1, {position: [0, 10, 220]});
+  pass.prepareLights(frame);
+  pass.prepare(frame);
+  assert.equal(pass.poleRibbons, 2);
+  assert.equal(pass.stats.instances, 3, 'front + rear + pod (2 poles moved to ribbons)');
+  pass.encode(device.encoder, frame);
+  const passes = device.log.filter((e) => e.type === 'render');
+  assert.equal(passes.length, 2, 'vehicles pass + ribbon pass for far poles');
+  const ribbonDraw = passes[1].calls.find((c) => c[0] === 'draw');
+  assert.deepEqual(ribbonDraw, ['draw', 6, 2, 0, 0]);
+  pass.dispose();
+});
+
+test('prepareLights registers lights for the current frame without double-stepping pose history in prepare', async () => {
+  const {pass, lights, scene} = await makePass(1);
+  scene.transit = {vehicles: [bus(0)], wires: null};
+  const f1 = frameAt(1, {position: [0, 2, 80]});
+  pass.prepareLights(f1);
+  assert.equal(lights.dynamic.size, 2, 'head + tail registered before clusters.prepare');
+  const h1 = lights.dynamic.get('transit:b1:head');
+  assert.ok((h1.flags & LIGHT_FLAG.SPOT) && h1.dir, 'forward-cone spotlight metadata attached');
+  pass.prepare(f1);
+  // Move bus forward by 1 m on frame 2; prepareLights updates position immediately.
+  scene.transit = {vehicles: [bus(1)], wires: null};
+  const f2 = frameAt(2, {position: [0, 2, 80]});
+  pass.prepareLights(f2);
+  const h2 = lights.dynamic.get('transit:b1:head');
+  assert.ok(close(h2.position[0] - h1.position[0], 1, 1e-6), 'light position matches frame 2 with 0-frame lag');
+  pass.prepare(f2);
+  pass.dispose();
 });

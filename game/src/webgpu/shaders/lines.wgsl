@@ -24,7 +24,7 @@ struct LineParams {       // 64 B, group 3 binding 0
   camDelta : vec4f,       // xyz = camera position - previous camera position (m), w unused
   proj     : vec4f,       // x = focal length in pixels (height / 2 / tan(fovY / 2)), y = min core px, z = quad margin px, w = near w
   wire     : vec4f,       // rgb = linear albedo, w = specular strength
-  misc     : vec4f,
+  misc     : vec4f,       // x > 0.5: dynamic camera-relative segments (wireChunks[chunk] = prevDelta)
 }
 
 @group(3) @binding(0) var<uniform> lineParams : LineParams;
@@ -61,7 +61,9 @@ fn wireClipNear(p: vec4f, q: vec4f, near: f32) -> vec4f {
 @vertex
 fn wireVs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> WireOut {
   let seg = wireSegments[ii];
-  let origin = wireChunks[seg.chunk].xyz;
+  let dynamicSeg = lineParams.misc.x > 0.5;
+  let chunkVec = wireChunks[seg.chunk].xyz;
+  let origin = select(chunkVec, vec3f(0.0), dynamicSeg);
   let a = origin + seg.a;
   let b = origin + seg.b;
   let near = lineParams.proj.w;
@@ -110,8 +112,9 @@ fn wireVs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> W
   o.cover = min(widthPx / core, 1.0);
   let along = normalize(b - a);
   o.side = normalize(cross(along, normalize(-pCam)));
+  let prevDelta = select(lineParams.camDelta.xyz, chunkVec, dynamicSeg);
   o.currNj = frame.viewProjNoJitter * vec4f(pCam, 1.0);
-  o.prevNj = frame.prevViewProj * vec4f(pCam + lineParams.camDelta.xyz, 1.0);
+  o.prevNj = frame.prevViewProj * vec4f(pCam + prevDelta, 1.0);
   return o;
 }
 

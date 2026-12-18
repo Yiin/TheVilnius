@@ -86,6 +86,26 @@ export function colorClassForKelvin(kelvin) {
 // Intensity code 1-4095 is exp2((code - 2048) / 128): 2^-16 to 2^16 in 0.54 % steps. Code 0 is off.
 export const INTENSITY_BIAS = 2048, INTENSITY_STEPS = 128;
 export const RANGE_STEP_M = 0.25, RANGE_MAX_M = 255 * RANGE_STEP_M;
+// Forward headlight cone encoding when LIGHT_FLAG_VEHICLE | LIGHT_FLAG_SPOT are both set:
+// 6-bit azimuth yaw (64 headings, 5.625 deg steps) packed into unused bits 28-31 (hi 4), 26 (bit 1), 24 (bit 0),
+// with a dipped low-beam pitch (~8.8 deg down onto the road).
+export const HEADLIGHT_YAW_BITS = 6;
+export const HEADLIGHT_YAW_STEPS = 1 << HEADLIGHT_YAW_BITS;
+export const HEADLIGHT_DIP_Y = -0.154;
+export const HEADLIGHT_HORIZ = 0.988;
+
+export function encodeSpotYaw(dir) {
+  if (!dir) return 0;
+  const dx = dir[0] ?? 1, dz = dir[2] ?? 0;
+  if (Math.hypot(dx, dz) < 1e-9) return 0;
+  const frac = ((Math.atan2(dz, dx) / (2 * Math.PI)) % 1 + 1) % 1;
+  return Math.round(frac * HEADLIGHT_YAW_STEPS) & (HEADLIGHT_YAW_STEPS - 1);
+}
+
+export function decodeSpotDir(yawCode) {
+  const angle = (yawCode & (HEADLIGHT_YAW_STEPS - 1)) * (2 * Math.PI / HEADLIGHT_YAW_STEPS);
+  return [Math.cos(angle) * HEADLIGHT_HORIZ, HEADLIGHT_DIP_Y, Math.sin(angle) * HEADLIGHT_HORIZ];
+}
 
 export function encodeIntensity(intensity) {
   if (!(intensity > 0)) return 0;
@@ -93,15 +113,35 @@ export function encodeIntensity(intensity) {
 }
 export const decodeIntensity = (code) => (code ? 2 ** ((code - INTENSITY_BIAS) / INTENSITY_STEPS) : 0);
 
-/** The Light.packed word. flags are LIGHT_FLAG_* values (already in bits 24-31). */
-export function packLight({colorClass = 0, intensity = 0, range = 0, flags = 0}) {
+const VEH_SPOT = (LIGHT_FLAG.VEHICLE | LIGHT_FLAG.SPOT) >>> 0;
+
+/**
+ * The Light.packed word. flags are LIGHT_FLAG_* values (already in bits 24-31).
+ * For vehicle headlights (`flags & LIGHT_FLAG.VEHICLE` with `dir`), sets LIGHT_FLAG.SPOT and packs the
+ * 6-bit forward azimuth into bits 28-31, 26 and 24 (cluster-sample.wgsl / fog.wgsl decode the forward cone).
+ */
+export function packLight({colorClass = 0, intensity = 0, range = 0, flags = 0, dir = null}) {
   const r = Math.min(255, Math.max(0, Math.round(range / RANGE_STEP_M)));
-  return ((colorClass & 0xf) | (encodeIntensity(intensity) << 4) | (r << 16) | (flags & 0xff000000)) >>> 0;
+  let high = (flags & 0xff000000) >>> 0;
+  if (dir && (high & LIGHT_FLAG.VEHICLE)) {
+    const yaw = encodeSpotYaw(dir);
+    high = (VEH_SPOT | ((yaw & 0x3c) << 26) | ((yaw & 0x2) << 25) | ((yaw & 0x1) << 24)) >>> 0;
+  }
+  return ((colorClass & 0xf) | (encodeIntensity(intensity) << 4) | (r << 16) | high) >>> 0;
 }
 
 export function unpackLight(packed) {
-  return {colorClass: packed & 0xf, intensity: decodeIntensity((packed >>> 4) & 0xfff),
-    range: ((packed >>> 16) & 0xff) * RANGE_STEP_M, flags: (packed & 0xff000000) >>> 0};
+  const base = {
+    colorClass: packed & 0xf,
+    intensity: decodeIntensity((packed >>> 4) & 0xfff),
+    range: ((packed >>> 16) & 0xff) * RANGE_STEP_M,
+    flags: (packed & 0xff000000) >>> 0,
+  };
+  if ((packed & VEH_SPOT) === VEH_SPOT) {
+    const yaw = ((packed >>> 26) & 0x3c) | ((packed >>> 25) & 0x2) | ((packed >>> 24) & 0x1);
+    return {...base, flags: VEH_SPOT, yaw, dir: decodeSpotDir(yaw)};
+  }
+  return base;
 }
 
 // --- Sources ---------------------------------------------------------------------------------------------------

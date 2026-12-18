@@ -155,7 +155,13 @@ fn lampLight(posCam: vec3f, dir: vec3f, uv: vec2f, depth: f32) -> vec3f {
     let classId = light.packed & 0xfu;
     let up = classId == 8u || classId == 9u;
     let c = select(-l.y, l.y, up);
-    let spot = select(1.0, select(smoothstep(0.0, 0.55, c), smoothstep(0.45, 0.8, c), up), (light.packed & LIGHT_FLAG_SPOT) != 0u);
+    let ySpot = select(smoothstep(0.0, 0.55, c), smoothstep(0.45, 0.8, c), up);
+    let isVehSpot = (light.packed & (LIGHT_FLAG_VEHICLE | LIGHT_FLAG_SPOT)) == (LIGHT_FLAG_VEHICLE | LIGHT_FLAG_SPOT);
+    let yawCode = ((light.packed >> 26u) & 0x3cu) | ((light.packed >> 25u) & 0x2u) | ((light.packed >> 24u) & 0x1u);
+    let yawAngle = f32(yawCode) * (6.2831853 / 64.0);
+    let beamDir = vec3f(cos(yawAngle) * 0.988, -0.154, sin(yawAngle) * 0.988);
+    let headSpot = smoothstep(0.70, 0.95, dot(l, beamDir));
+    let spot = select(1.0, select(ySpot, headSpot, isVehSpot), (light.packed & LIGHT_FLAG_SPOT) != 0u);
     let w = saturate(1.0 - (d2 * d2) / (range * range * range * range));
     let code = (light.packed >> 4u) & 0xfffu;
     let irradiance = exp2((f32(code) - 2048.0) / 128.0) * w * w / max(d2, 0.25) * spot;

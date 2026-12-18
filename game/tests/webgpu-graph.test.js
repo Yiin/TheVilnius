@@ -10,7 +10,7 @@ import {SAMPLE_FUNCTIONS, SHADER_MODULE_ORDER, FRAME_BYTES, STRUCTS} from '../sr
 import {createVramTracker} from '../src/webgpu/engine/device.js';
 import {createGpuProfiler} from '../src/webgpu/engine/profiler.js';
 import {PASSES, PASS_ORDER} from '../src/webgpu/passes/index.js';
-import {createFrameGraph, SKY_BLUE} from '../src/webgpu/engine/frame-graph.js';
+import {createFrameGraph, POST_LATE_ORDER, SKY_BLUE} from '../src/webgpu/engine/frame-graph.js';
 import {createTargets, SCREEN_TARGETS, SHADOW_CASCADE_SIZE} from '../src/webgpu/engine/targets.js';
 import {
   createCamera, halton, HALTON_16, invert4, jitterProjection, mul4, relative, reverseZInfinite, splitF64,
@@ -91,7 +91,7 @@ function fakeContext() {
 }
 
 // A pass that records its calls. gpuPasses = number of render passes it begins in encode().
-function recordingPass(name, calls, {gpuPasses = 1, late = false, shadow = false, reflect = false, present = false, attach = null} = {}) {
+function recordingPass(name, calls, {gpuPasses = 1, late = false, lights = false, shadow = false, reflect = false, present = false, attach = null} = {}) {
   const pass = {
     name, budgetMs: {laptop: 1, rtx5090: 0.5},
     resize: (w, h) => calls.push(`${name}.resize(${w}x${h})`),
@@ -107,6 +107,7 @@ function recordingPass(name, calls, {gpuPasses = 1, late = false, shadow = false
     dispose: () => calls.push(`${name}.dispose`),
   };
   if (late) pass.encodeLate = () => calls.push(`${name}.late`);
+  if (lights) pass.prepareLights = () => calls.push(`${name}.prepareLights`);
   if (shadow) pass.encodeShadow = () => {};
   if (reflect) pass.encodeReflection = () => {};
   return pass;
@@ -137,25 +138,39 @@ test('every pass stub exports createPass and returns null (feature off)', async 
 
 // --- frame graph ----------------------------------------------------------------------------------------
 
-test('frame graph runs prepare, encode and encodeLate in pass order, then resolves before submit', async () => {
+test('frame graph runs prepareLights before clusters, encodeLate before ao/water/fog/post, then resolves before submit', async () => {
   const device = fakeDevice({timestamps: true});
   const profiler = createGpuProfiler({device});
   const calls = [];
+  const ctx = graphCtx(device, profiler);
+  ctx.pools.fog = {apply() { calls.push('fog.apply'); return true; }};
   const passes = BLUEPRINT_ORDER.map((name) => ({name, createPass: () => recordingPass(name, calls, {
-    late: name === 'cull' || name === 'opaque', shadow: name === 'opaque', reflect: name === 'opaque' || name === 'transit',
+    late: name === 'cull' || name === 'opaque' || name === 'foliage',
+    lights: name === 'transit',
+    shadow: name === 'opaque', reflect: name === 'opaque' || name === 'transit',
     present: name === 'post'})}));
-  const graph = await createFrameGraph({ctx: graphCtx(device, profiler), passes, format: 'bgra8unorm'});
+  const graph = await createFrameGraph({ctx, passes, format: 'bgra8unorm'});
   assert.deepEqual(graph.order, BLUEPRINT_ORDER);
   graph.resize(640, 360);
   calls.length = 0;
   profiler.frame(0);
   const frame = frameOf();
   graph.run(frame);
+  const early = BLUEPRINT_ORDER.filter((n) => !POST_LATE_ORDER.includes(n));
   assert.deepEqual(calls, [
+    'transit.prepareLights',
     ...BLUEPRINT_ORDER.map((n) => `${n}.prepare`),
-    ...BLUEPRINT_ORDER.map((n) => `${n}.encode`),
-    'cull.late', 'opaque.late',
+    ...early.map((n) => `${n}.encode`),
+    'cull.late', 'opaque.late', 'foliage.late',
+    'ao.encode', 'water.encode', 'highlight.encode', 'fog.apply', 'post.encode',
   ]);
+  assert.ok(calls.indexOf('transit.prepareLights') < calls.indexOf('clusters.prepare'),
+    'vehicle lights register before clusters.prepare uploads them (0-frame lag)');
+  for (const lateName of ['cull.late', 'opaque.late', 'foliage.late']) {
+    for (const consumer of ['ao.encode', 'water.encode', 'fog.apply', 'post.encode']) {
+      assert.ok(calls.indexOf(lateName) < calls.indexOf(consumer), `${lateName} runs before ${consumer}`);
+    }
+  }
   assert.deepEqual(frame.casters.map((p) => p.name), ['opaque']);
   assert.deepEqual(frame.reflectors.map((p) => p.name), BLUEPRINT_ORDER.filter((n) => n === 'opaque' || n === 'transit'),
     'reflectors include passes without encodeShadow');

@@ -1,7 +1,9 @@
 // Ordered frame graph (ARCH1 3.9, 4). One command encoder per frame:
+//   prepareLights(frame) for dynamic light producers (e.g. transit), before clusters.prepare uploads them
 //   prepare(frame) for every pass, in order
-//   encode(encoder, frame) for every pass, in order; pools.fog.apply runs right before post
-//   encodeLate(encoder, frame) for every pass that has it (cull rebuilds Hi-Z first: it runs first)
+//   encode(encoder, frame) for early scene passes (cull, shadows, sky, fog, clusters, opaque, foliage, crowns, transit)
+//   encodeLate(encoder, frame) for every pass that has it (cull rebuilds Hi-Z and runs phase-2 cull first, then late draws)
+//   encode(encoder, frame) for post-late consumers in order: ao, water, highlight, pools.fog.apply, post
 //   present fallback when no pass wrote frame.output: HDR blit, or sky-blue clear when nothing drew
 //   profiler resolve, submit, profiler readback
 // Every GPU pass a pass begins gets profiler timestamps under the pass name ("name", "name/2", ...), and each
@@ -9,6 +11,10 @@
 
 import {assertPass} from './contract.js';
 import {PASSES} from '../passes/index.js';
+
+// Passes that read the finished opaque + late depth/normal/HDR targets and must run after encodeLate.
+export const POST_LATE_ORDER = Object.freeze(['ao', 'water', 'highlight', 'post']);
+const POST_LATE_SET = new Set(POST_LATE_ORDER);
 
 // Linear-light sky blue: what the canvas shows while no pass draws (same colour as the facade's clear).
 export const SKY_BLUE = Object.freeze({r: 0.529, g: 0.808, b: 0.922, a: 1});
@@ -67,6 +73,10 @@ export async function createFrameGraph({ctx, passes = PASSES, format, now = () =
     return pass && {...p, pass};
   }));
   const live = created.filter(Boolean);
+  const earlyPasses = live.filter((p) => !POST_LATE_SET.has(p.name));
+  const latePasses = live.filter((p) => typeof p.pass.encodeLate === 'function');
+  const postLatePasses = POST_LATE_ORDER.map((name) => live.find((p) => p.name === name)).filter(Boolean);
+  const lightPreparers = live.filter((p) => typeof p.pass.prepareLights === 'function');
   const casters = live.filter((p) => typeof p.pass.encodeShadow === 'function').map((p) => p.pass);
   const reflectors = live.filter((p) => typeof p.pass.encodeReflection === 'function').map((p) => p.pass);
   let blit = null;          // {pipeline, layout}, created on first use
@@ -140,15 +150,21 @@ export async function createFrameGraph({ctx, passes = PASSES, format, now = () =
         return {view, clearValue: CLEAR[name] ?? {r: 0, g: 0, b: 0, a: 0}, loadOp: first ? 'clear' : 'load', storeOp: 'store', ...overrides};
       };
 
+      // Register dynamic vehicle lights before clusters.prepare uploads the light buffer (0-frame lag).
+      for (const {name, pass} of lightPreparers) timed(`${name}:lights`, () => pass.prepareLights(frame));
       for (const {name, pass} of live) timed(`${name}:prepare`, () => pass.prepare(frame));
       const encoder = device.createCommandEncoder({label: `vt:frame:${frame.index}`});
-      for (const {name, pass} of live) {
+      for (const {name, pass} of earlyPasses) {
+        timed(name, () => pass.encode(profiledEncoder(encoder, profiler, name), frame));
+      }
+      // Rebuild Hi-Z and draw phase-2 disoccluded geometry into hdr/depth/motion/normal before ao, water, fog and post.
+      for (const {name, pass} of latePasses) {
+        timed(`${name}:late`, () => pass.encodeLate(profiledEncoder(encoder, profiler, `${name}:late`), frame));
+      }
+      for (const {name, pass} of postLatePasses) {
         // Scene fog composite: after the last HDR + depth writer (highlight), before post's TAA, bloom and AgX.
         if (name === 'post') timed('fog/apply', () => ctx.pools?.fog?.apply?.(profiledEncoder(encoder, profiler, 'fog/apply'), frame));
         timed(name, () => pass.encode(profiledEncoder(encoder, profiler, name), frame));
-      }
-      for (const {name, pass} of live) {
-        if (pass.encodeLate) timed(`${name}:late`, () => pass.encodeLate(profiledEncoder(encoder, profiler, `${name}:late`), frame));
       }
       if (!frame.presented) presentFallback(encoder, frame);
       const slot = profiler?.resolve(encoder) ?? null;
@@ -160,6 +176,10 @@ export async function createFrameGraph({ctx, passes = PASSES, format, now = () =
     dispose() {
       for (const {pass} of live) pass.dispose();
       live.length = 0;
+      earlyPasses.length = 0;
+      latePasses.length = 0;
+      postLatePasses.length = 0;
+      lightPreparers.length = 0;
     },
   };
 }

@@ -6,9 +6,9 @@ import {readFile, stat} from 'node:fs/promises';
 
 import {LIGHT_FLAG, WGSL_CONSTANTS} from '../src/webgpu/engine/contract.js';
 import {
-  CLASS, CLUSTER, COLOR_CLASSES, LIGHT_RESIDENT_CAP, LIGHT_STRIDE, MIN_GPU_LIGHTS, RANGE_STEP_M, colorClassForKelvin,
-  createLights, decodeDistantLamps, decodeIntensity, distantLampClass, encodeIntensity, kelvinToLinear, nightFromSun,
-  packLight, tileLampLights, unpackLight,
+  CLASS, CLUSTER, COLOR_CLASSES, HEADLIGHT_DIP_Y, LIGHT_RESIDENT_CAP, LIGHT_STRIDE, MIN_GPU_LIGHTS, RANGE_STEP_M,
+  colorClassForKelvin, createLights, decodeDistantLamps, decodeIntensity, decodeSpotDir, distantLampClass,
+  encodeIntensity, encodeSpotYaw, kelvinToLinear, nightFromSun, packLight, tileLampLights, unpackLight,
 } from '../src/webgpu/engine/lights.js';
 import {
   COUNTER_WORDS, PARAMS_BYTES, READBACK_BYTES, WORKGROUP, clusterGrid, clusterIndex, counterStats, createPass,
@@ -439,4 +439,30 @@ test('clusterAssign applies the same sphere-vs-box test as the JS reference', as
   const wgsl = stripComments(await readShader('clusters'));
   assert.match(wgsl, /fn boxDistSq\(/);
   assert.match(wgsl, /boxDistSq\(vp, boxLo, boxHi\) > rr \* rr/);
+});
+
+test('vehicle headlight spotlights pack 6-bit forward yaw inside Light.packed and decode in cluster-sample/fog WGSL', async () => {
+  for (const [dx, dz] of [[1, 0], [0, 1], [-1, 0], [0, -1], [0.707, 0.707], [-0.8, 0.6]]) {
+    const packed = packLight({
+      colorClass: CLASS.headlight, intensity: 65, range: 26,
+      flags: LIGHT_FLAG.VEHICLE | LIGHT_FLAG.SPOT, dir: [dx, 0, dz],
+    });
+    const back = unpackLight(packed);
+    assert.equal(back.colorClass, CLASS.headlight);
+    assert.equal(back.range, 26);
+    assert.equal(back.flags, (LIGHT_FLAG.VEHICLE | LIGHT_FLAG.SPOT) >>> 0);
+    assert.equal(back.yaw, encodeSpotYaw([dx, 0, dz]));
+    assert.deepEqual(back.dir, decodeSpotDir(back.yaw));
+    // Forward direction matches input azimuth within half a 5.625 deg step (< 0.05 rad) and dips downward.
+    const len = Math.hypot(dx, dz);
+    const dotHoriz = (back.dir[0] * dx + back.dir[2] * dz) / (len * Math.hypot(back.dir[0], back.dir[2]));
+    assert.ok(dotHoriz > Math.cos(Math.PI / 64) - 1e-6, `azimuth accuracy for (${dx}, ${dz}): dot=${dotHoriz}`);
+    assert.equal(back.dir[1], HEADLIGHT_DIP_Y, 'dipped low-beam onto the road');
+  }
+  // Both cluster-sample.wgsl and fog.wgsl decode the forward cone when LIGHT_FLAG_VEHICLE | LIGHT_FLAG_SPOT are set.
+  for (const name of ['cluster-sample', 'fog']) {
+    const wgsl = stripComments(await readShader(name));
+    assert.match(wgsl, /LIGHT_FLAG_VEHICLE \| LIGHT_FLAG_SPOT/);
+    assert.match(wgsl, /smoothstep\(0\.70, 0\.95/);
+  }
 });

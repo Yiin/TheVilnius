@@ -19,9 +19,9 @@
 // changed), a jump longer than TELEPORT_M or a camera cut (frame.historyReset) sets previous = current, so TAA
 // never smears a vehicle across the screen.
 //
-// Lights: at dusk and night the nearest MAX_LIT_VEHICLES within LIT_RANGE_M get a headlight pool ahead of the nose
-// and a red taillight glow behind the tail through pools.lights.registerDynamic. passes/clusters.js uploads in its
-// prepare, which runs before this one, so the lights follow their vehicle one frame late (about 25 cm at 50 km/h).
+// Lights: at dusk and night the nearest MAX_LIT_VEHICLES within LIT_RANGE_M get a forward-cone headlight spotlight
+// ahead of the nose and a red taillight glow behind the tail through pools.lights.registerDynamic. frame-graph.js
+// runs transit.prepareLights(frame) before clusters.prepare(frame) so lights track the current frame with 0-frame lag.
 
 import {LIGHT_FLAG} from '../engine/contract.js';
 import {CLASS} from '../engine/lights.js';
@@ -43,6 +43,8 @@ export const WIRE_MARGIN_PX = 1;
 export const WIRE_DRAW_M = 1500;           // past this a wire's coverage is below 1/250 of a pixel
 export const WIRE_RADIUS_M = 0.006;        // 107 mm² grooved contact wire
 export const WIRE_HEIGHT_M = 5.8;
+export const POLE_RIBBON_M = 30;           // beyond this distance, trolleybus poles draw via lines.wgsl ribbons
+export const POLE_RADIUS_M = 0.025;        // 5 cm pole diameter -> 2.5 cm physical radius
 export const TELEPORT_M = 40;
 export const MAX_LIT_VEHICLES = 48;
 export const LIT_RANGE_M = 150;
@@ -213,7 +215,7 @@ export function vehicleInstances(vehicle) {
     const length = p.length > 0 ? p.length : b.length;
     const flags = kindBits | brake | (i === 0 && mesh !== 'busRear' ? FLAG.FRONT : 0) |
       (mesh === 'busFront' ? 0 : FLAG.REAR);
-    out.push({mesh, pos: p.position, ...basisOf(p.dir), scale: length / b.length,
+    out.push({mesh, pos: [p.position[0], p.position[1], p.position[2]], ...basisOf(p.dir), scale: length / b.length,
       dims: [length / 2, b.height, b.half], flags});
   });
   if (kind === KIND.trolleybus) {
@@ -284,15 +286,50 @@ export function createPoseTracker() {
 }
 
 /**
- * Pack VehicleInst records (shaders/transit.wgsl, 128 B), grouped by mesh. Returns {count, draws: [{mesh,
- * firstInstance, instanceCount}]} and fills `buffer` (ArrayBuffer, grown by the caller).
+ * Pack VehicleInst records (shaders/transit.wgsl, 128 B), grouped by mesh. Trolleybus poles beyond poleRibbonM
+ * metres from the camera are routed to `poleRibbons` for the anti-aliased lines.wgsl ribbon path so far poles
+ * stay continuous instead of breaking into sub-pixel dots.
+ * Returns {count, draws: [{mesh, firstInstance, instanceCount}], poleRibbons} and fills `buffer`.
  */
-export function packVehicles(tracked, camera, buffer) {
+export function packVehicles(tracked, camera, buffer, {poleRibbonM = POLE_RIBBON_M} = {}) {
   const byMesh = new Map(MESHES.map((m) => [m, []]));
+  const poleRibbons = [];
+  const camPos = camera.position;
+  const prevCam = camera.prevPosition ?? camPos;
+  const ribbonSq = poleRibbonM * poleRibbonM;
   for (const t of tracked) {
     const seed = hashId(t.vehicle.id) & 0xffff;
     const paint = paintOf(t.vehicle);
-    t.curr.forEach((inst, i) => byMesh.get(inst.mesh).push([inst, t.prev[i], seed, paint]));
+    t.curr.forEach((inst, i) => {
+      const prev = t.prev[i];
+      if (inst.mesh === 'pole' && poleRibbonM < Infinity) {
+        const mx = inst.pos[0] + inst.X[0] * inst.scale * 0.5;
+        const my = inst.pos[1] + inst.X[1] * inst.scale * 0.5;
+        const mz = inst.pos[2] + inst.X[2] * inst.scale * 0.5;
+        const dx = mx - camPos[0], dy = my - camPos[1], dz = mz - camPos[2];
+        if (dx * dx + dy * dy + dz * dz > ribbonSq) {
+          const pmx = prev.pos[0] + prev.X[0] * prev.scale * 0.5;
+          const pmy = prev.pos[1] + prev.X[1] * prev.scale * 0.5;
+          const pmz = prev.pos[2] + prev.X[2] * prev.scale * 0.5;
+          poleRibbons.push({
+            a: [inst.pos[0] - camPos[0], inst.pos[1] - camPos[1], inst.pos[2] - camPos[2]],
+            b: [
+              inst.pos[0] + inst.X[0] * inst.scale - camPos[0],
+              inst.pos[1] + inst.X[1] * inst.scale - camPos[1],
+              inst.pos[2] + inst.X[2] * inst.scale - camPos[2],
+            ],
+            prevDelta: [
+              (pmx - prevCam[0]) - dx,
+              (pmy - prevCam[1]) - dy,
+              (pmz - prevCam[2]) - dz,
+            ],
+            radius: POLE_RADIUS_M,
+          });
+          return;
+        }
+      }
+      byMesh.get(inst.mesh).push([inst, prev, seed, paint]);
+    });
   }
   const f32 = new Float32Array(buffer), u32 = new Uint32Array(buffer);
   const draws = [];
@@ -303,14 +340,30 @@ export function packVehicles(tracked, camera, buffer) {
     draws.push({mesh, firstInstance: n, instanceCount: list.length});
     for (const [inst, prev, seed, paint] of list) {
       const o = n * 32;
-      rows(f32, o, inst, camera.position);
-      rows(f32, o + 12, prev, camera.prevPosition ?? camera.position);
+      rows(f32, o, inst, camPos);
+      rows(f32, o + 12, prev, prevCam);
       f32.set([inst.dims[0], inst.dims[1], inst.dims[2], inst.scale], o + 24);
       u32.set([paint, inst.flags, seed, meshId], o + 28);
       n++;
     }
   });
-  return {count: n, draws};
+  return {count: n, draws, poleRibbons};
+}
+
+/** Pack dynamic far trolleybus pole ribbons into WireSegment (32 B) and per-segment prevDelta (16 B) buffers. */
+export function packPoleRibbons(poleRibbons, segBuffer, chunkBuffer) {
+  const f32 = new Float32Array(segBuffer), u32 = new Uint32Array(segBuffer);
+  const c32 = new Float32Array(chunkBuffer);
+  for (let i = 0; i < poleRibbons.length; i++) {
+    const p = poleRibbons[i];
+    const o = i * 8;
+    f32.set(p.a, o);
+    u32[o + 3] = i;
+    f32.set(p.b, o + 4);
+    f32[o + 7] = p.radius;
+    c32.set([p.prevDelta[0], p.prevDelta[1], p.prevDelta[2], 0], i * 4);
+  }
+  return poleRibbons.length;
 }
 
 export const instanceCount = (tracked) => tracked.reduce((n, t) => n + t.curr.length, 0);
@@ -336,11 +389,16 @@ export function vehicleLights(tracked, cameraPosition, night) {
     const nose = bodies[0], tail = bodies[bodies.length - 1];
     const big = t.vehicle.kind === 'bus' || t.vehicle.kind === 'trolleybus';
     const at = (inst, dx, dy) => [0, 1, 2].map((k) => inst.pos[k] + inst.X[k] * dx + inst.Y[k] * dy);
-    const flags = LIGHT_FLAG.VEHICLE;
-    out.push({id: `transit:${t.vehicle.id}:head`, light: {position: at(nose, nose.dims[0] + 4, big ? 1.0 : 0.8),
-      colorClass: CLASS.headlight, intensity: 40 * night, range: 18, flags}});
+    out.push({id: `transit:${t.vehicle.id}:head`, light: {
+      position: at(nose, nose.dims[0] + 0.35, big ? 0.85 : 0.72),
+      dir: nose.X,
+      colorClass: CLASS.headlight,
+      intensity: 65 * night,
+      range: 26,
+      flags: LIGHT_FLAG.VEHICLE | LIGHT_FLAG.SPOT,
+    }});
     out.push({id: `transit:${t.vehicle.id}:tail`, light: {position: at(tail, -tail.dims[0] - 0.7, big ? 1.0 : 0.85),
-      colorClass: CLASS.taillight, intensity: (t.vehicle.braking ? 2.5 : 0.8) * night, range: 5, flags}});
+      colorClass: CLASS.taillight, intensity: (t.vehicle.braking ? 2.5 : 0.8) * night, range: 5, flags: LIGHT_FLAG.VEHICLE}});
   }
   return out;
 }
@@ -394,7 +452,7 @@ export function wireCoverage(radius, distance, focalPx) {
   return {widthPx, core, cover: Math.min(widthPx / core, 1), halfQuad: core / 2 + WIRE_MARGIN_PX};
 }
 
-/** LineParams (shaders/lines.wgsl, 64 B). */
+/** LineParams (shaders/lines.wgsl, 64 B) for static overhead wires. */
 export function packLineParams(camera, out = new Float32Array(LINE_PARAMS_BYTES / 4)) {
   const prev = camera.prevPosition ?? camera.position;
   out.set([camera.position[0] - prev[0], camera.position[1] - prev[1], camera.position[2] - prev[2], 0], 0);
@@ -402,6 +460,14 @@ export function packLineParams(camera, out = new Float32Array(LINE_PARAMS_BYTES 
   out.set([focal, WIRE_MIN_PX, WIRE_MARGIN_PX, camera.near ?? 0.1], 4);
   out.set([0.045, 0.04, 0.035, 0.6], 8);   // weathered copper: dark brown-grey, a soft glint
   out.set([0, 0, 0, 0], 12);
+  return out;
+}
+
+/** LineParams (shaders/lines.wgsl, 64 B) for dynamic far trolleybus poles (misc.x = 1). */
+export function packPoleLineParams(camera, out = new Float32Array(LINE_PARAMS_BYTES / 4)) {
+  packLineParams(camera, out);
+  out.set([0.42, 0.42, 0.44, 0.8], 8);     // bare steel pole (matches transit.wgsl PART_METAL)
+  out.set([1, 0, 0, 0], 12);               // dynamic camera-relative segments with per-segment prevDelta
   return out;
 }
 
@@ -466,6 +532,8 @@ async function build(ctx) {
   const casterData = new Float32Array(CASTER_BYTES / 4);
   const lineParams = device.createBuffer({label: 'vt:transit:line-params', size: LINE_PARAMS_BYTES, usage: BUFFER.UNIFORM | BUFFER.COPY_DST});
   const lineData = new Float32Array(LINE_PARAMS_BYTES / 4);
+  const poleLineParams = device.createBuffer({label: 'vt:transit:pole-line-params', size: LINE_PARAMS_BYTES, usage: BUFFER.UNIFORM | BUFFER.COPY_DST});
+  const poleLineData = new Float32Array(LINE_PARAMS_BYTES / 4);
 
   let capacity = 0, instances = null, instanceData = new ArrayBuffer(0), casterGroups = [];
   function ensureInstances(n) {
@@ -478,6 +546,18 @@ async function build(ctx) {
       layout: casterG3, entries: [{binding: 0, resource: {buffer: caster, offset: i * CASTER_STRIDE, size: CASTER_BYTES}},
         {binding: 1, resource: {buffer: instances}}]}));
     bindKey = null;
+  }
+
+  let poleCapacity = 0, poleSegments = null, poleChunks = null, poleSegData = new ArrayBuffer(0), poleChunkData = new ArrayBuffer(0);
+  function ensurePoles(n) {
+    if (n <= poleCapacity) return;
+    poleCapacity = Math.max(32, 2 ** Math.ceil(Math.log2(n)));
+    poleSegments?.destroy?.(); poleChunks?.destroy?.();
+    poleSegments = device.createBuffer({label: 'vt:transit:pole-ribbons', size: poleCapacity * WIRE_SEGMENT_BYTES, usage: BUFFER.STORAGE | BUFFER.COPY_DST});
+    poleChunks = device.createBuffer({label: 'vt:transit:pole-deltas', size: poleCapacity * 16, usage: BUFFER.STORAGE | BUFFER.COPY_DST});
+    poleSegData = new ArrayBuffer(poleCapacity * WIRE_SEGMENT_BYTES);
+    poleChunkData = new ArrayBuffer(poleCapacity * 16);
+    poleWireKey = null;
   }
 
   let wireSource = null, wireVersion, wire = {count: 0, chunks: []}, segments = null, chunkBuffer = null, chunkData = null;
@@ -513,13 +593,15 @@ async function build(ctx) {
     layout: pipe.getBindGroupLayout(index), entries: entries.map(([binding, resource]) => ({binding, resource}))});
   const buf = (buffer) => ({buffer});
   const sameKey = (a, b) => a && b && a.length === b.length && a.every((x, k) => x === b[k]);
-  let bind = null, bindKey = null, wireBind = null, wireKey = null;
+  let bind = null, bindKey = null, wireBind = null, wireKey = null, poleWireBind = null, poleWireKey = null;
 
   const tracker = createPoseTracker();
-  let drawn = {count: 0, draws: []};
+  let drawn = {count: 0, draws: [], poleRibbons: []};
   let wireDraws = [];
+  let poleRibbonCount = 0;
   let lit = new Set();
   let camera = null;
+  let preparedFrame = null, preparedTracked = [], preparedNight = 0, preparedInput = null;
 
   function setLights(list) {
     const lights = pools?.lights;
@@ -536,23 +618,52 @@ async function build(ctx) {
     shadowDynamic: true,
     /** Last frame's instance and wire draw counts (tests, debug overlay). */
     get stats() { return {instances: drawn.count, draws: drawn.draws.length, wireChunks: wireDraws.length, vehicles: tracker.size}; },
+    /** Count of far trolleybus poles (> POLE_RIBBON_M) routed through lines.wgsl ribbons this frame. */
+    get poleRibbons() { return poleRibbonCount; },
 
     resize() {},
 
-    prepare(frame) {
+    /**
+     * Update vehicle poses and register dynamic headlights/taillights BEFORE clusters.prepare(frame) runs,
+     * eliminating the 1-frame light lag. prepare(frame) reuses the tracked poses for the same frame.
+     */
+    prepareLights(frame) {
       camera = frame.camera ?? null;
-      const input = (frame.scene ?? scene)?.transit ?? scene?.transit ?? null;
-      if (!camera?.position) { drawn = {count: 0, draws: []}; wireDraws = []; setLights([]); return; }
-      const tracked = tracker.update(input?.vehicles ?? [], {reset: !!frame.historyReset});
+      preparedInput = (frame.scene ?? scene)?.transit ?? scene?.transit ?? null;
+      preparedNight = pools?.lights?.night?.(frame.scene?.sun ?? scene?.sun) ?? 0;
+      if (!camera?.position) {
+        preparedTracked = [];
+        setLights([]);
+      } else {
+        preparedTracked = tracker.update(preparedInput?.vehicles ?? [], {reset: !!frame.historyReset});
+        setLights(vehicleLights(preparedTracked, camera.position, preparedNight));
+      }
+      preparedFrame = frame;
+    },
+
+    prepare(frame) {
+      if (preparedFrame !== frame) pass.prepareLights(frame);
+      preparedFrame = null;
+      const input = preparedInput;
+      const night = preparedNight;
+      const tracked = preparedTracked;
+      if (!camera?.position) { drawn = {count: 0, draws: [], poleRibbons: []}; wireDraws = []; poleRibbonCount = 0; return; }
       const n = instanceCount(tracked);
       if (n) {
         ensureInstances(n);
         drawn = packVehicles(tracked, camera, instanceData);
-        device.queue.writeBuffer(instances, 0, instanceData, 0, drawn.count * VEHICLE_INST_BYTES);
-      } else drawn = {count: 0, draws: []};
+        if (drawn.count) device.queue.writeBuffer(instances, 0, instanceData, 0, drawn.count * VEHICLE_INST_BYTES);
+      } else drawn = {count: 0, draws: [], poleRibbons: []};
 
-      const night = pools?.lights?.night?.(frame.scene?.sun ?? scene?.sun) ?? 0;
-      setLights(vehicleLights(tracked, camera.position, night));
+      poleRibbonCount = drawn.poleRibbons.length;
+      if (poleRibbonCount) {
+        ensurePoles(poleRibbonCount);
+        packPoleRibbons(drawn.poleRibbons, poleSegData, poleChunkData);
+        device.queue.writeBuffer(poleSegments, 0, poleSegData, 0, poleRibbonCount * WIRE_SEGMENT_BYTES);
+        device.queue.writeBuffer(poleChunks, 0, poleChunkData, 0, poleRibbonCount * 16);
+        device.queue.writeBuffer(poleLineParams, 0, packPoleLineParams(camera, poleLineData));
+      }
+
       paramData.set([night, DRL, (frame.time ?? 0) % 3600, 0, 0, 0, 0, 0]);
       device.queue.writeBuffer(params, 0, paramData);
 
@@ -571,7 +682,7 @@ async function build(ctx) {
 
     encode(encoder, frame) {
       const sky = pools?.sky;
-      if (!sky || !frame.uniforms || (!drawn.count && !wireDraws.length)) return;
+      if (!sky || !frame.uniforms || (!drawn.count && !wireDraws.length && !poleRibbonCount)) return;
       const shadows = frame.shadows?.view ? frame.shadows : fallbacks().shadows;
       const clusterBuffers = pools?.lights?.clusterBuffers;
       const lights = clusterBuffers?.lights ? clusterBuffers : fallbacks().lights;
@@ -602,21 +713,35 @@ async function build(ctx) {
         rp.end();
       }
 
-      if (wireDraws.length) {
-        const key = [frame.uniforms, sky.sampler, sky.skyView, sky.aerial, segments, chunkBuffer];
-        if (!sameKey(key, wireKey)) {
-          wireBind = [group(wirePipe, 0, g0), group(wirePipe, 1, []), group(wirePipe, 2, []),
-            group(wirePipe, 3, [[0, buf(lineParams)], [1, buf(segments)], [2, buf(chunkBuffer)]])];
-          wireKey = key;
-        }
+      if (wireDraws.length || poleRibbonCount) {
         const rp = encoder.beginRenderPass({label: 'vt:transit:wires',
           colorAttachments: [frame.attach('hdr'), frame.attach('motion')], depthStencilAttachment: frame.attach('depth')});
         rp.setPipeline(wirePipe);
-        wireBind.forEach((g, i) => rp.setBindGroup(i, g));
-        for (const c of wireDraws) {
-          rp.draw(6, c.count, 0, c.first);
+        if (wireDraws.length) {
+          const key = [frame.uniforms, sky.sampler, sky.skyView, sky.aerial, segments, chunkBuffer];
+          if (!sameKey(key, wireKey)) {
+            wireBind = [group(wirePipe, 0, g0), group(wirePipe, 1, []), group(wirePipe, 2, []),
+              group(wirePipe, 3, [[0, buf(lineParams)], [1, buf(segments)], [2, buf(chunkBuffer)]])];
+            wireKey = key;
+          }
+          wireBind.forEach((g, i) => rp.setBindGroup(i, g));
+          for (const c of wireDraws) {
+            rp.draw(6, c.count, 0, c.first);
+            frame.stats.calls++;
+            frame.stats.triangles += 2 * c.count;
+          }
+        }
+        if (poleRibbonCount) {
+          const key = [frame.uniforms, sky.sampler, sky.skyView, sky.aerial, poleSegments, poleChunks];
+          if (!sameKey(key, poleWireKey)) {
+            poleWireBind = [group(wirePipe, 0, g0), group(wirePipe, 1, []), group(wirePipe, 2, []),
+              group(wirePipe, 3, [[0, buf(poleLineParams)], [1, buf(poleSegments)], [2, buf(poleChunks)]])];
+            poleWireKey = key;
+          }
+          poleWireBind.forEach((g, i) => rp.setBindGroup(i, g));
+          rp.draw(6, poleRibbonCount, 0, 0);
           frame.stats.calls++;
-          frame.stats.triangles += 2 * c.count;
+          frame.stats.triangles += 2 * poleRibbonCount;
         }
         rp.end();
       }
@@ -642,7 +767,7 @@ async function build(ctx) {
 
     dispose() {
       setLights([]);
-      for (const b of [vertices, params, caster, lineParams, instances, segments, chunkBuffer]) b?.destroy?.();
+      for (const b of [vertices, params, caster, lineParams, poleLineParams, instances, segments, chunkBuffer, poleSegments, poleChunks]) b?.destroy?.();
       fallback?.destroy();
     },
   };

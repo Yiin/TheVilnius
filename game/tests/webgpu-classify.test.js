@@ -3,9 +3,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import * as THREE from 'three';
-import {BIN, MATERIAL_SLOTS, SLOT} from '../src/webgpu/engine/contract.js';
+import {BIN, INSTANCE_BYTES, MATERIAL_SLOTS, ORIGIN_BYTES, DRAW_RECORD_BYTES, SLOT} from '../src/webgpu/engine/contract.js';
 import {classify, classifyPart, createCensus, censusSummary, describe, slotForKey} from '../src/webgpu/engine/classify.js';
-import {FULL_WALK_FRAMES, createSceneSync} from '../src/webgpu/engine/scene-sync.js';
+import {FULL_WALK_FRAMES, createSceneSync, extractWireLines, foliageLodKind} from '../src/webgpu/engine/scene-sync.js';
+import {LOD_KIND, LOD_KIND_SHIFT} from '../src/webgpu/passes/foliage.js';
+import {createVramTracker} from '../src/webgpu/engine/device.js';
+import {createPoseTracker} from '../src/webgpu/passes/transit.js';
 import {MATERIAL_KEY_ANCHORS, MATERIAL_KEY_FILES, materialKeys, tagMaterialKeys} from '../src/webgpu/bridge/material-keys.js';
 
 const SRC = new URL('../src/', import.meta.url);
@@ -227,4 +230,241 @@ test('classifyPart caches per material and object', () => {
   const m = keyed('geo:water'), o = mesh('river', m);
   assert.equal(classifyPart(o, m), classifyPart(o, m));
   assert.equal(classifyPart(o, m).bin, BIN.WATER);
+});
+
+// --- LOD_KIND, GPU drawBuffers.instances, and scene.transit (beads yxl.71, yxl.67) --------------------------
+
+test('scene sync encodes foliage LOD_KIND in DrawRecord.slotFlags bits 24-25', () => {
+  const {scene, camera} = syncScene();
+  const veg = new THREE.Group();
+  veg.name = 'Vegetation';
+  scene.add(veg);
+  const crown = mesh('broadleaf overview', new THREE.MeshStandardMaterial(), veg);
+  const cards = mesh('linden leaf sprays', new THREE.MeshStandardMaterial(), veg);
+  const impostor = mesh('birch impostors', new THREE.MeshStandardMaterial(), veg);
+  const trunks = mesh('Trunks', new THREE.MeshStandardMaterial(), veg);
+  const road = mesh('road', keyed('geo:road'), scene);
+
+  assert.equal(foliageLodKind(crown), LOD_KIND.CROWN);
+  assert.equal(foliageLodKind(cards), LOD_KIND.CARDS);
+  assert.equal(foliageLodKind(impostor), LOD_KIND.IMPOSTOR);
+  assert.equal(foliageLodKind(trunks), LOD_KIND.CROWN);
+
+  const sync = createSceneSync();
+  const out = sync.frame(scene, camera);
+  const view = new DataView(out.records);
+  const flagFor = (obj) => {
+    const idx = out.draws.findIndex((d) => d.object === obj);
+    assert.ok(idx >= 0, `missing record for ${obj.name}`);
+    return view.getUint32(idx * DRAW_RECORD_BYTES + 44, true);
+  };
+  assert.equal((flagFor(crown) >>> LOD_KIND_SHIFT) & 3, LOD_KIND.CROWN);
+  assert.equal(flagFor(crown) & 0xffff, SLOT['broadleaf leaves']);
+  assert.equal((flagFor(cards) >>> LOD_KIND_SHIFT) & 3, LOD_KIND.CARDS);
+  assert.equal(flagFor(cards) & 0xffff, SLOT['broadleaf leaves']);
+  assert.equal((flagFor(impostor) >>> LOD_KIND_SHIFT) & 3, LOD_KIND.IMPOSTOR);
+  assert.equal(flagFor(impostor) & 0xffff, SLOT['broadleaf leaves']);
+  assert.equal((flagFor(trunks) >>> LOD_KIND_SHIFT) & 3, LOD_KIND.CROWN);
+  assert.equal(flagFor(trunks) & 0xffff, SLOT['bark']);
+  assert.equal((flagFor(road) >>> LOD_KIND_SHIFT) & 3, 0, 'non-foliage keeps zero LOD bits');
+});
+
+test('scene sync allocates, uploads, tracks and disposes GPU scene.drawBuffers.instances', () => {
+  const {scene, tiles, camera} = syncScene();
+  camera.position.set(100, 10, 200);
+  camera.updateMatrixWorld();
+  const inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), keyed('geo:road'), 4);
+  for (let i = 0; i < 4; i++) inst.setMatrixAt(i, new THREE.Matrix4().makeTranslation(i * 3, 0, 0));
+  tiles.add(inst);
+
+  const writes = [];
+  const created = [];
+  const fakeDev = {
+    createBuffer: (desc) => {
+      const b = {...desc, destroyed: false, destroy() { this.destroyed = true; }};
+      created.push(b);
+      return b;
+    },
+    queue: {writeBuffer: (buffer, offset, data, dataOffset, size) => writes.push({buffer, offset, size})},
+  };
+  const vram = createVramTracker();
+  const target = {};
+  const sync = createSceneSync({device: fakeDev, target, vram});
+  const out = sync.frame(scene, camera);
+
+  assert.ok(target.drawBuffers, 'publishes drawBuffers on target scene');
+  assert.equal(target.drawBuffers, out.drawBuffers);
+  assert.ok(target.drawBuffers.instances, 'publishes GPU instances buffer');
+  assert.equal(target.drawBuffers.instances.label, 'vt:scene:instances');
+  assert.equal(target.drawBuffers.instances.usage, 0x80 | 0x8, 'STORAGE | COPY_DST');
+  assert.equal(target.drawBuffers.recordCount, 1);
+  assert.equal(target.drawBuffers.instanceCount, 4);
+  assert.equal(target.drawBuffers.generation, 1);
+  const labels = vram.snapshot().pools.drawlists.labels;
+  assert.ok(labels['drawlists/instances'] >= 64 * INSTANCE_BYTES, 'tracked under drawlists/instances');
+  assert.ok(labels['drawlists/records'] >= 64 * DRAW_RECORD_BYTES);
+  assert.ok(labels['drawlists/origins'] >= 64 * ORIGIN_BYTES);
+  assert.ok(writes.some((w) => w.buffer === target.drawBuffers.instances && w.size === 4 * INSTANCE_BYTES));
+
+  // Growing past initial 64-instance capacity reallocates, bumps generation, and frees the old buffer.
+  const big = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), keyed('geo:road'), 100);
+  tiles.add(big);
+  const oldInstances = target.drawBuffers.instances;
+  sync.frame(scene, camera);
+  assert.ok(oldInstances.destroyed, 'old instances buffer destroyed on growth');
+  assert.equal(target.drawBuffers.generation, 2);
+  assert.equal(target.drawBuffers.instanceCount, 104);
+
+  sync.dispose();
+  assert.equal(target.drawBuffers, null);
+  assert.ok(created.every((b) => b.destroyed), 'every GPU buffer destroyed on dispose');
+  assert.equal(vram.snapshot().total, 0, 'VRAM tracker returns to 0 after dispose');
+});
+
+test('scene sync publishes scene.transit with rigid buses, articulated trolleybuses, cars and cached wire polylines', () => {
+  const {scene, camera} = syncScene();
+
+  // 1. Articulated trolleybus: 'Scheduled t1' with front segment + 'joint' rear segment + tall pole geometry.
+  const trolley = new THREE.Group();
+  trolley.name = 'Scheduled t1';
+  trolley.position.set(100, 0.48, 200);
+  const frontSeg = new THREE.Group();
+  frontSeg.position.set(4.5, 0, 0);
+  const frontPaint = new THREE.Mesh(new THREE.BoxGeometry(9.6, 3.0, 2.5), new THREE.MeshStandardMaterial({color: '#c4122f'}));
+  frontPaint.name = 'paint';
+  frontSeg.add(frontPaint);
+  trolley.add(frontSeg);
+  const joint = new THREE.Group();
+  joint.name = 'joint';
+  joint.position.set(-0.8, 0, 0);
+  joint.rotation.y = 0.25;
+  const rearSeg = new THREE.Group();
+  rearSeg.position.set(-3.8, 0, 0);
+  const rearBody = new THREE.Mesh(new THREE.BoxGeometry(7.2, 3.0, 2.5), new THREE.MeshStandardMaterial({color: '#c4122f'}));
+  const rearTail = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.2, 0.2), new THREE.MeshStandardMaterial({emissive: 0xff0000, emissiveIntensity: 3.0}));
+  rearTail.name = 'tail';
+  const poleMesh = new THREE.Mesh(new THREE.BoxGeometry(0.1, 5.2, 0.1), new THREE.MeshStandardMaterial());
+  poleMesh.position.y = 2.6; // reaches y = 5.2 > 4.2 -> trolleybus detection
+  rearSeg.add(rearBody, rearTail, poleMesh);
+  joint.add(rearSeg);
+  trolley.add(joint);
+  scene.add(trolley);
+
+  // 2. Rigid bus: 'Scheduled b2'.
+  const bus = new THREE.Group();
+  bus.name = 'Scheduled b2';
+  bus.position.set(50, 0.48, 80);
+  const busSeg = new THREE.Group();
+  const busPaint = new THREE.Mesh(new THREE.BoxGeometry(12, 3.0, 2.5), new THREE.MeshStandardMaterial({color: '#1f4e96'}));
+  busPaint.name = 'paint';
+  busSeg.add(busPaint);
+  bus.add(busSeg);
+  scene.add(bus);
+
+  // 3. Near road traffic car batch: 'Road traffic hatchback'.
+  const carGroup = new THREE.Group();
+  carGroup.name = 'Road traffic hatchback';
+  const carPaint = new THREE.InstancedMesh(new THREE.BoxGeometry(4.5, 1.4, 1.8), new THREE.MeshStandardMaterial(), 2);
+  carPaint.name = 'paint';
+  carPaint.setMatrixAt(0, new THREE.Matrix4().makeTranslation(10, 0.43, 20));
+  carPaint.setMatrixAt(1, new THREE.Matrix4().makeRotationY(Math.PI / 2).setPosition(30, 0.43, 40));
+  carPaint.setColorAt(0, new THREE.Color('#224488'));
+  carPaint.setColorAt(1, new THREE.Color('#eeeeee'));
+  const carTail = new THREE.InstancedMesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial(), 2);
+  carTail.name = 'tail';
+  carTail.setMatrixAt(0, new THREE.Matrix4().makeTranslation(10, 0.43, 20));
+  carTail.setMatrixAt(1, new THREE.Matrix4().makeTranslation(30, 0.43, 40));
+  carTail.setColorAt(0, new THREE.Color('#ff3a22')); // braking
+  carTail.setColorAt(1, new THREE.Color('#7b261c')); // day non-braking
+  carGroup.add(carPaint, carTail);
+  scene.add(carGroup);
+
+  // 4. Far road traffic trolleybus + car ('Far road traffic ...').
+  const farGeo = new THREE.BoxGeometry(1, 1, 1);
+  farGeo.setAttribute('trafficLights', new THREE.InstancedBufferAttribute(new Float32Array([1, 1, 0, 0]), 4));
+  const farTrolley = new THREE.InstancedMesh(farGeo, new THREE.MeshStandardMaterial(), 1);
+  farTrolley.name = 'Far road traffic trolleybus';
+  farTrolley.setMatrixAt(0, new THREE.Matrix4().makeScale(12, 3.1, 2.5).setPosition(400, 0, 500));
+  farTrolley.setColorAt(0, new THREE.Color('#c4122f'));
+  scene.add(farTrolley);
+
+  // 5. Overhead trolley wire quad-strip Mesh ('street|main|wire') + LineSegments wire.
+  const street = new THREE.Group();
+  street.name = 'Street space';
+  scene.add(street);
+  const stripGeo = new THREE.BufferGeometry();
+  // Two chained quad segments: (0, 5.8, 0) -> (10, 5.8, 0) -> (20, 5.8, 2), half-width 0.027 m in Z.
+  const verts = [
+    0, 5.8, -0.027, 0, 5.8, 0.027, 10, 5.8, -0.027, 0, 5.8, 0.027, 10, 5.8, 0.027, 10, 5.8, -0.027,
+    10, 5.8, -0.027, 10, 5.8, 0.027, 20, 5.8, 1.973, 10, 5.8, 0.027, 20, 5.8, 2.027, 20, 5.8, 1.973,
+  ];
+  stripGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  const wireMesh = new THREE.Mesh(stripGeo, keyed('street|main|wire'));
+  wireMesh.name = 'wire';
+  street.add(wireMesh);
+
+  const lineGeo = new THREE.BufferGeometry();
+  lineGeo.setAttribute('position', new THREE.Float32BufferAttribute([100, 5.8, 0, 120, 5.8, 0], 3));
+  const wireLines = new THREE.LineSegments(lineGeo, keyed('street|main|wire'));
+  street.add(wireLines);
+
+  const target = {};
+  const sync = createSceneSync({target});
+  const out1 = sync.frame(scene, camera);
+  assert.equal(target.transit, out1.transit);
+  const {vehicles, wires} = target.transit;
+  assert.equal(vehicles.length, 5, 'articulated trolleybus + rigid bus + 2 near cars + 1 far trolleybus');
+
+  const vt = vehicles.find((v) => v.id === 't1');
+  assert.equal(vt.kind, 'trolleybus');
+  assert.equal(vt.parts.length, 2, 'articulated trolleybus publishes front and rear parts');
+  assert.equal(vt.braking, true);
+  assert.equal(vt.color, 0xc4122f);
+  assert.ok(Math.abs(vt.parts[0].position[0] - 104.5) < 1e-4);
+  assert.ok(Math.abs(vt.parts[1].dir[2] + Math.sin(0.25)) < 1e-4, 'rear part follows joint bend');
+
+  const vb = vehicles.find((v) => v.id === 'b2');
+  assert.equal(vb.kind, 'bus');
+  assert.equal(vb.parts.length, 1);
+  assert.equal(vb.braking, false);
+  assert.equal(vb.color, 0x1f4e96);
+
+  const car0 = vehicles.find((v) => v.id === 'Road traffic hatchback:0');
+  const car1 = vehicles.find((v) => v.id === 'Road traffic hatchback:1');
+  assert.equal(car0.kind, 'car');
+  assert.equal(car0.braking, true);
+  assert.equal(car0.color, 0x224488);
+  assert.equal(car1.braking, false);
+  assert.ok(Math.abs(car1.parts[0].dir[2] + 1) < 1e-4, 'rotated car faces -Z');
+
+  const farT = vehicles.find((v) => v.id === 'Far road traffic trolleybus:0');
+  assert.equal(farT.kind, 'trolleybus');
+  assert.equal(farT.braking, true);
+  assert.ok(Math.abs(farT.parts[0].length - 12) < 1e-4);
+
+  // Wire polylines: chained quad strip (3 points = 9 floats) + LineSegments (2 points = 6 floats).
+  assert.equal(wires.version, 1);
+  assert.equal(wires.lines.length, 2);
+  assert.equal(wires.lines[0].points.length, 9, 'consecutive quad segments chain into one polyline');
+  assert.deepEqual(wires.lines[0].points.map((v) => +v.toFixed(3)), [0, 5.8, 0, 10, 5.8, 0, 20, 5.8, 2]);
+  assert.deepEqual(wires.lines[1].points.map((v) => +v.toFixed(3)), [100, 5.8, 0, 120, 5.8, 0]);
+  assert.equal(extractWireLines(wireMesh).length, 1);
+
+  // Double-buffered vehicle pool preserves previous frame poses for PoseTracker, and static wires keep same version.
+  const tracker = createPoseTracker();
+  tracker.update(target.transit.vehicles);
+  bus.position.x = 52;
+  bus.updateMatrixWorld(true);
+  const out2 = sync.frame(scene, camera);
+  assert.equal(out2.transit.wires, wires, 'unchanged wires reuse exact cached object without bumping version');
+  const tracked2 = tracker.update(out2.transit.vehicles);
+  const tb = tracked2.find((t) => t.vehicle.id === 'b2');
+  assert.ok(Math.abs(tb.prev[0].pos[0] - 50) < 1e-4 && Math.abs(tb.curr[0].pos[0] - 52) < 1e-4,
+    'ping-pong pool keeps previous frame pose intact for motion vectors');
+
+  // Removing a wire mesh bumps wires.version.
+  wireLines.removeFromParent();
+  const out3 = sync.frame(scene, camera);
+  assert.equal(out3.transit.wires.version, 2);
+  assert.equal(out3.transit.wires.lines.length, 1);
 });
