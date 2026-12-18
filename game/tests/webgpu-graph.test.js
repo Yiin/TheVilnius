@@ -393,7 +393,7 @@ test('shader-lib composes modules in contract order, once each, with a Surface f
   const entry = '@fragment fn fs() -> @location(0) vec4f { return vec4f(sunShadow(vec3f(0.0), vec3f(0.0, 1.0, 0.0), 1.0)); }';
   const composed = lib.compose(entry);
   const order = [...composed.code.matchAll(/^\/\/ @module (\S+)$/gm)].map((m) => m[1]);
-  assert.deepEqual(order, ['common', 'surface-fallback', 'sky-sample', 'shadow-sample', 'cluster-sample', 'ao-sample', 'entry']);
+  assert.deepEqual(order, ['common', 'surface-fallback', 'sky-sample', 'shadow-sample', 'cluster-sample', 'ao-sample', 'ground', 'entry']);
   assert.deepEqual(composed.modules, order);
   const fns = [...stripComments(composed.code).matchAll(/\bfn\s+(\w+)/g)].map((m) => m[1]);
   assert.equal(new Set(fns).size, fns.length, 'no function defined twice');
