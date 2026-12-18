@@ -6,7 +6,7 @@
 // pool fence.
 
 import * as contract from './contract.js';
-import {BIN, DRAW_RECORD_BYTES, FRAME_BYTES, INSTANCE_BYTES, ORIGIN_BYTES, STRUCTS, WGSL_CONSTANTS} from './contract.js';
+import {BANK_MAX_BYTES, BIN, DRAW_RECORD_BYTES, FRAME_BYTES, INSTANCE_BYTES, ORIGIN_BYTES, SLOT, STRUCTS, WGSL_CONSTANTS} from './contract.js';
 import {track, untrack} from './device.js';
 import {createGpuProfiler, installProfiler} from './profiler.js';
 import {createGeometryPool} from './pool.js';
@@ -16,7 +16,7 @@ import {aaOffFrom} from '../passes/post.js';
 import {seasonOf} from '../passes/fog.js';
 import {OP_FLAG, OWNER_HEADER_WORDS, packOwnerBits} from '../passes/opaque.js';
 import {LOD_KIND, LOD_KIND_SHIFT} from '../passes/foliage.js';
-import {createTargets} from './targets.js';
+import {createTargets, TEXTURE_USAGE} from './targets.js';
 import {createFrameGraph} from './frame-graph.js';
 import {createShaderLib} from './shader-lib.js';
 import {createTextures} from './textures.js';
@@ -26,6 +26,10 @@ import {createRenderAssets} from './render-assets.js';
 
 // GPUBufferUsage bit values from the WebGPU spec (the global is browser-only).
 const BUFFER_COPY_SRC = 0x4, BUFFER_COPY_DST = 0x8, BUFFER_UNIFORM = 0x40, BUFFER_STORAGE = 0x80;
+const VT36_PREFERRED_BANK_BYTES = 512 * 1024 * 1024;
+const ENGINE_UPLOAD_BYTES_PER_FRAME = 4 * 1024 * 1024;
+const TERRAIN_TEX_MAX_SIZE = 2048;
+const GROUND_SLOT = SLOT['orthophoto ground'];
 // Far end of the light clusters' log depth slices (metres). Lamps beyond it do not light the scene.
 export const CLUSTER_FAR_M = 5000;
 const DEFAULT_FOV_DEG = 50;
@@ -129,30 +133,75 @@ const UTF8_ENC = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 
 export function crc32(str) {
   let c = 0xffffffff;
-  if (UTF8_ENC) {
-    const bytes = UTF8_ENC.encode(String(str));
-    for (let i = 0; i < bytes.length; i++) c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  } else {
-    const s = String(str);
-    for (let i = 0; i < s.length; i++) c = CRC32_TABLE[(c ^ s.charCodeAt(i)) & 0xff] ^ (c >>> 8);
+  const s = String(str);
+  let ascii = true;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch > 0x7f) { ascii = false; break; }
+    c = CRC32_TABLE[(c ^ ch) & 0xff] ^ (c >>> 8);
+  }
+  if (!ascii) {
+    c = 0xffffffff;
+    if (UTF8_ENC) {
+      const bytes = UTF8_ENC.encode(s);
+      for (let i = 0; i < bytes.length; i++) c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    } else {
+      for (let i = 0; i < s.length; i++) c = CRC32_TABLE[(c ^ s.charCodeAt(i)) & 0xff] ^ (c >>> 8);
+    }
   }
   return (c ^ 0xffffffff) >>> 0;
+}
+
+/** Decode Tyaicoon base-layer delta-encoded decimetre terrain rows into float32 metres above datum. */
+export function decodeBaseHeights(terrain) {
+  const {heights, columns, rows} = terrain ?? {};
+  if (!heights || !(columns > 0) || !(rows > 0) || heights.length < columns * rows) return null;
+  const out = new Float32Array(columns * rows);
+  for (let r = 0; r < rows; r++) {
+    let value = 0;
+    const base = r * columns;
+    for (let c = 0; c < columns; c++) {
+      value += heights[base + c];
+      out[base + c] = value / 10;
+    }
+  }
+  return out;
+}
+
+/** Scene frame centre [cx, cz] matching Tyaicoon tiles.js sceneFrame(manifest). */
+export function sceneFrameCenter(manifest) {
+  const bbox = manifest?.bbox;
+  if (!Array.isArray(bbox) || bbox.length !== 4) return [0, 0];
+  const [west, south, east, north] = bbox;
+  const origin = Array.isArray(manifest.origin) && manifest.origin.length === 2
+    ? manifest.origin : [(west + east) / 2, (south + north) / 2];
+  const metresLon = 111320 * Math.cos((origin[1] * Math.PI) / 180);
+  return [(((west + east) / 2) - origin[0]) * metresLon, (origin[1] - ((south + north) / 2)) * 111132];
 }
 
 /**
  * Extract per-vertex or per-mesh IEEE CRC-32 featureKey packer options from Tyaicoon mesh userData.
  * Matches harness/roofs_3d.py so Pastatai_3D hiddenFeatureBits suppresses classic roofs cleanly and
  * material.wgsl gets per-building variation/window seeds.
+ * Also records compact per-building local Y bounds when `metaOut` is supplied (for floating-roof guards).
  */
-export function featureKeysFor(geometry, object) {
+export function featureKeysFor(geometry, object, metaOut = null) {
   const u = object?.userData;
   if (!u) return undefined;
   const pos = geometry?.attributes?.position;
   const vCount = pos?.count ?? 0;
+  const posArr = pos ? (pos.isInterleavedBufferAttribute ? null : pos.array) : null;
+  const posStride = pos?.itemSize ?? 3;
+  const isRoofMesh = isRoofMaterial(object?.material);
+
   if (Array.isArray(u.entries) && u.ends && u.entries.length > 0 && u.entries.length === u.ends.length && vCount > 0) {
     const keys = new Uint32Array(vCount);
     const idx = geometry.index;
     const idxArr = idx ? (idx.isInterleavedBufferAttribute ? null : idx.array) : null;
+    const bKeys = metaOut ? new Uint32Array(u.entries.length) : null;
+    const bMinY = metaOut ? new Float32Array(u.entries.length) : null;
+    const bMaxY = metaOut ? new Float32Array(u.entries.length) : null;
+    let bCount = 0;
     let prevTri = 0;
     for (let i = 0; i < u.entries.length; i++) {
       const endTri = u.ends[i] | 0;
@@ -161,29 +210,173 @@ export function featureKeysFor(geometry, object) {
         const key = crc32(id);
         const start = prevTri * 3;
         const end = endTri * 3;
+        let minY = Infinity, maxY = -Infinity;
         if (idx) {
           const lim = Math.min(idx.count, end);
           if (idxArr) {
             for (let k = start; k < lim; k++) {
               const v = idxArr[k];
-              if (v < vCount) keys[v] = key;
+              if (v < vCount) {
+                keys[v] = key;
+                if (bKeys) {
+                  const y = posArr ? posArr[v * posStride + 1] : pos.getY(v);
+                  if (y < minY) minY = y;
+                  if (y > maxY) maxY = y;
+                }
+              }
             }
           } else {
             for (let k = start; k < lim; k++) {
               const v = idx.getX(k);
-              if (v < vCount) keys[v] = key;
+              if (v < vCount) {
+                keys[v] = key;
+                if (bKeys) {
+                  const y = posArr ? posArr[v * posStride + 1] : pos.getY(v);
+                  if (y < minY) minY = y;
+                  if (y > maxY) maxY = y;
+                }
+              }
             }
           }
         } else {
-          keys.fill(key, Math.min(start, vCount), Math.min(end, vCount));
+          const s0 = Math.min(start, vCount), e0 = Math.min(end, vCount);
+          keys.fill(key, s0, e0);
+          if (bKeys) {
+            if (posArr) {
+              for (let v = s0; v < e0; v++) {
+                const y = posArr[v * posStride + 1];
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+              }
+            } else {
+              for (let v = s0; v < e0; v++) {
+                const y = pos.getY(v);
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+              }
+            }
+          }
+        }
+        if (bKeys && Number.isFinite(minY)) {
+          bKeys[bCount] = key;
+          bMinY[bCount] = minY;
+          bMaxY[bCount] = maxY;
+          bCount++;
         }
       }
       prevTri = endTri;
     }
+    if (metaOut && bCount > 0) {
+      metaOut.meta = {
+        keys: bCount === bKeys.length ? bKeys : bKeys.subarray(0, bCount),
+        minY: bCount === bMinY.length ? bMinY : bMinY.subarray(0, bCount),
+        maxY: bCount === bMaxY.length ? bMaxY : bMaxY.subarray(0, bCount),
+        isRoof: isRoofMesh,
+      };
+    }
     return {attributes: {featureKey: {array: keys, itemSize: 1}}};
   }
-  if (u.feature?.id != null) return {featureKey: crc32(u.feature.id)};
+  if (u.feature?.id != null) {
+    const key = crc32(u.feature.id);
+    if (metaOut && vCount > 0) {
+      let minY = Infinity, maxY = -Infinity;
+      if (geometry.boundingBox) {
+        minY = geometry.boundingBox.min.y;
+        maxY = geometry.boundingBox.max.y;
+      } else if (posArr) {
+        for (let v = 0; v < vCount; v++) {
+          const y = posArr[v * posStride + 1];
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      } else {
+        for (let v = 0; v < vCount; v++) {
+          const y = pos.getY(v);
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+      if (Number.isFinite(minY)) {
+        metaOut.meta = {
+          keys: new Uint32Array([key]),
+          minY: new Float32Array([minY]),
+          maxY: new Float32Array([maxY]),
+          isRoof: isRoofMesh,
+        };
+      }
+    }
+    return {featureKey: key};
+  }
   return undefined;
+}
+
+function isRoofMaterial(material) {
+  if (!material) return false;
+  if (Array.isArray(material)) return material.every((m) => isRoofMaterial(m));
+  const key = material.userData?.vtKey ?? material.name ?? '';
+  return key === 'fabric:roof' || key.startsWith('shell:');
+}
+
+// Capture a lightweight attribute snapshot holding strong refs to the live TypedArrays before Tyaicoon's
+// releaseArray() replaces attr.array with a 1-element stub. Allows incremental 0.55 ms/frame GPU packing!
+function cloneAttrSnapshot(attr) {
+  if (!attr) return null;
+  if (attr.isInterleavedBufferAttribute) {
+    const arr = attr.data?.array;
+    if (!arr) return null;
+    const stride = attr.data.stride;
+    const offset = attr.offset;
+    const itemSize = attr.itemSize;
+    const normalized = Boolean(attr.normalized);
+    const count = attr.count;
+    const div = normalized ? (arr instanceof Int8Array ? 127 : arr instanceof Uint8Array || arr instanceof Uint8ClampedArray ? 255
+      : arr instanceof Int16Array ? 32767 : arr instanceof Uint16Array ? 65535 : 1) : 0;
+    return {
+      isInterleavedBufferAttribute: true,
+      count, itemSize, normalized, offset,
+      data: {array: arr, stride},
+      getComponent(i, c) {
+        const v = arr[i * stride + offset + c];
+        return div ? Math.max(v / div, -1) : v;
+      },
+      getX(i) { return this.getComponent(i, 0); },
+      getY(i) { return this.getComponent(i, 1); },
+      getZ(i) { return this.getComponent(i, 2); },
+    };
+  }
+  const arr = attr.array;
+  if (!arr) return null;
+  return {
+    array: arr,
+    count: attr.count,
+    itemSize: attr.itemSize,
+    normalized: Boolean(attr.normalized),
+    isInterleavedBufferAttribute: false,
+    getX(i) { return arr[i * attr.itemSize]; },
+    getY(i) { return arr[i * attr.itemSize + 1]; },
+    getZ(i) { return arr[i * attr.itemSize + 2]; },
+  };
+}
+
+function snapshotGeometry(geometry) {
+  const attrs = geometry?.attributes;
+  if (!attrs?.position) return null;
+  const pos = cloneAttrSnapshot(attrs.position);
+  if (!pos || !(pos.count > 0)) return null;
+  const idx = geometry.index ? cloneAttrSnapshot(geometry.index) : null;
+  if (geometry.index && (!idx || !(idx.count > 0))) return null;
+  return {
+    attributes: {
+      position: pos,
+      normal: cloneAttrSnapshot(attrs.normal),
+      uv: cloneAttrSnapshot(attrs.uv),
+      color: cloneAttrSnapshot(attrs.color),
+    },
+    index: idx,
+    groups: geometry.groups?.length ? geometry.groups.slice() : [],
+    boundingBox: geometry.boundingBox ? geometry.boundingBox.clone() : null,
+    boundingSphere: geometry.boundingSphere ? geometry.boundingSphere.clone() : null,
+  };
 }
 
 // Detect Tyaicoon attributes whose onUploadCallback releases CPU typed arrays (e.g. `this.array = null` or stub).
@@ -222,8 +415,14 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   let poolFreezeTime = null;
   const poolNow = () => (poolFreezeTime !== null ? poolFreezeTime : now());
 
+  const maxBufSize = device.limits?.maxBufferSize ?? BANK_MAX_BYTES;
   const pools = {
-    geometry: createGeometryPool({device, now: poolNow}),
+    geometry: createGeometryPool({
+      device,
+      now: poolNow,
+      uploadBytes: ENGINE_UPLOAD_BYTES_PER_FRAME,
+      bankBytesByKind: {VT36: Math.min(maxBufSize, VT36_PREFERRED_BANK_BYTES)},
+    }),
     textures: createTextures({device}),
     ground: createGround({device}),
     lights: createLights(),
@@ -232,7 +431,10 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   const sceneSync = createSceneSync({pool: pools.geometry});
   const camera = createCamera();
   const targets = createTargets({device});
-  const scene = {three: null, camera: null, draws: [], lights: [], sun: null, shadowRefresh: new Set(), drawBuffers: null};
+  const scene = {
+    three: null, camera: null, draws: [], lights: [], sun: null, shadowRefresh: new Set(),
+    drawBuffers: null, terrainHeight: null, crownsResident: false, crownsCoverage: null, activeBuildings: null,
+  };
   const uniforms = device.createBuffer({
     label: 'vt:frame', size: FRAME_BYTES,
     usage: BUFFER_UNIFORM | BUFFER_COPY_DST | BUFFER_COPY_SRC,
@@ -247,8 +449,200 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     origins: null, originsCap: 0, originsBytes: 0, originsCpu: new Float32Array(0),
     ownerBits: null, ownerBytes: 0,
   };
-  let drawGen = 0, lastLayoutSig = '', lastSynced = null;
-  const prevOriginWorld = new WeakMap(); // Three Object3D -> [x, y, z] world origin on previous frame
+  let drawGen = 0, lastSynced = null;
+  let lastSigRecs = -1, lastSigInsts = -1, lastSigResident = -1, lastSigFirstBV = -1, lastSigLastBV = -1;
+  const lastSigBinStart = new Int32Array(BIN.COUNT + 1).fill(-1);
+  const prevOriginWorld = new WeakMap(); // Three Object3D -> Float64Array(3) world origin on previous frame
+
+  // Terrain heightfield for 6.5M Medziu_lajos crowns (base.terrain 100 m + live 9.5 m detail tile splatting).
+  const terrainState = {
+    tex: null, view: null, bytes: 0, width: 0, height: 0,
+    bounds: null, minY: -20, maxY: 260,
+    baseCols: 0, baseRows: 0, baseHeights: null, // compact 335x343 fallback grid (~450 KB)
+    splattedGeos: new WeakSet(),
+    frameCenter: [0, 0],
+  };
+
+  function sampleBaseFallback(wx, wz) {
+    const h = terrainState.baseHeights;
+    if (!h || !terrainState.bounds) return 0;
+    const [x0, z0, x1, z1] = terrainState.bounds;
+    const u = Math.min(1, Math.max(0, (wx - x0) / Math.max(1e-6, x1 - x0)));
+    const v = Math.min(1, Math.max(0, (wz - z0) / Math.max(1e-6, z1 - z0)));
+    const fx = u * (terrainState.baseCols - 1);
+    const fy = v * (terrainState.baseRows - 1);
+    const cx0 = Math.floor(fx), cy0 = Math.floor(fy);
+    const cx1 = Math.min(cx0 + 1, terrainState.baseCols - 1);
+    const cy1 = Math.min(cy0 + 1, terrainState.baseRows - 1);
+    const tx = fx - cx0, ty = fy - cy0;
+    const r0 = cy0 * terrainState.baseCols, r1 = cy1 * terrainState.baseCols;
+    const a = h[r0 + cx0] * (1 - tx) + h[r0 + cx1] * tx;
+    const b = h[r1 + cx0] * (1 - tx) + h[r1 + cx1] * tx;
+    return a * (1 - ty) + b * ty;
+  }
+
+  function installTerrainGrid(baseHeights, cols, rows, bounds) {
+    if (!baseHeights || !(cols > 1) || !(rows > 1) || !bounds || typeof device.createTexture !== 'function') return false;
+    const spanX = bounds[2] - bounds[0], spanZ = bounds[3] - bounds[1];
+    if (!(spanX > 0) || !(spanZ > 0)) return false;
+
+    terrainState.baseCols = cols;
+    terrainState.baseRows = rows;
+    terrainState.baseHeights = baseHeights;
+    terrainState.bounds = bounds;
+
+    // Choose 2048x2048 (~16 m/texel) for city-wide terrain so 9.5 m detail tile splats stay sharp on Gediminas Hill.
+    const wantLarge = Math.max(spanX, spanZ) >= 8000 && typeof device.queue?.writeTexture === 'function';
+    const maxDim = Math.min(TERRAIN_TEX_MAX_SIZE, device.limits?.maxTextureDimension2D ?? TERRAIN_TEX_MAX_SIZE);
+    const texW = wantLarge ? maxDim : cols;
+    const texH = wantLarge ? maxDim : rows;
+
+    let uploadData;
+    let minY = Infinity, maxY = -Infinity;
+    if (texW === cols && texH === rows) {
+      uploadData = baseHeights;
+      for (let i = 0; i < baseHeights.length; i++) {
+        const v = baseHeights[i];
+        if (v < minY) minY = v;
+        if (v > maxY) maxY = v;
+      }
+    } else {
+      uploadData = new Float32Array(texW * texH);
+      const sx = (cols - 1) / (texW - 1);
+      const sy = (rows - 1) / (texH - 1);
+      for (let y = 0; y < texH; y++) {
+        const fy = y * sy;
+        const y0 = Math.floor(fy), y1 = y0 < rows - 1 ? y0 + 1 : y0;
+        const ty = fy - y0, ity = 1 - ty;
+        const r0 = y0 * cols, r1 = y1 * cols, dst = y * texW;
+        for (let x = 0; x < texW; x++) {
+          const fx = x * sx;
+          const x0 = Math.floor(fx), x1 = x0 < cols - 1 ? x0 + 1 : x0;
+          const tx = fx - x0;
+          const a = baseHeights[r0 + x0] * (1 - tx) + baseHeights[r0 + x1] * tx;
+          const b = baseHeights[r1 + x0] * (1 - tx) + baseHeights[r1 + x1] * tx;
+          const v = a * ity + b * ty;
+          uploadData[dst + x] = v;
+          if (v < minY) minY = v;
+          if (v > maxY) maxY = v;
+        }
+      }
+    }
+    if (!Number.isFinite(minY)) { minY = -20; maxY = 260; }
+
+    if (terrainState.tex) {
+      terrainState.tex.destroy?.();
+      untrack('ground/terrain-height', terrainState.bytes);
+    }
+    const tex = device.createTexture({
+      label: 'vt:engine:terrain-height',
+      size: [texW, texH],
+      format: 'r32float',
+      usage: TEXTURE_USAGE.TEXTURE_BINDING | TEXTURE_USAGE.COPY_DST,
+    });
+    const bytes = texW * texH * 4;
+    device.queue.writeTexture?.({texture: tex}, uploadData, {bytesPerRow: texW * 4, rowsPerImage: texH}, [texW, texH]);
+    track('ground/terrain-height', bytes);
+
+    terrainState.tex = tex;
+    terrainState.view = tex.createView();
+    terrainState.bytes = bytes;
+    terrainState.width = texW;
+    terrainState.height = texH;
+    terrainState.minY = minY;
+    terrainState.maxY = maxY;
+
+    const info = {
+      texture: tex, view: terrainState.view, bounds, width: texW, height: texH,
+      scaleY: 1, offsetY: 0, minY, maxY,
+    };
+    scene.terrainHeight = info;
+    if (pools.ground) pools.ground.terrainHeight = info;
+    crownsPassRef?.setTerrainHeight?.(info);
+    return true;
+  }
+
+  function extractTerrainFromBaseMesh(mesh) {
+    if (terrainState.tex || !mesh?.geometry?.attributes?.position) return false;
+    const pos = mesh.geometry.attributes.position;
+    const arr = pos.isInterleavedBufferAttribute ? null : pos.array;
+    const n = pos.count ?? 0;
+    if (!arr || n < 4) return false;
+    // Detect row width from first x-wrap (Base terrain is laid out row-major along +X then +Z).
+    const z0 = arr[2];
+    let cols = 1;
+    while (cols < n && Math.abs(arr[cols * 3 + 2] - z0) < 1e-3) cols++;
+    if (cols < 2 || (n % cols) !== 0) return false;
+    const rows = n / cols;
+    if (rows < 2) return false;
+    const e = mesh.matrixWorld?.elements;
+    const ox = e ? e[12] : 0, oy = e ? e[13] : 0, oz = e ? e[14] : 0;
+    const minX = arr[0] + ox, minZ = arr[2] + oz;
+    const last = (n - 1) * 3;
+    const maxX = arr[last] + ox, maxZ = arr[last + 2] + oz;
+    if (!(maxX > minX) || !(maxZ > minZ)) return false;
+    const heights = new Float32Array(n);
+    // Base terrain vertices are sunk by SINK (~0.08 m) in base-layer.js; add +0.08 to match surface height.
+    for (let i = 0; i < n; i++) heights[i] = arr[i * 3 + 1] + oy + 0.08;
+    return installTerrainGrid(heights, cols, rows, [minX, minZ, maxX, maxZ]);
+  }
+
+  // Refine a ~32x32 sub-rectangle of the GPU heightfield from a detail tile's 9.5 m city_lattice terrain mesh.
+  function splatDetailTerrain(geometry, snapshot, object) {
+    if (!terrainState.tex || !terrainState.bounds || terrainState.splattedGeos.has(geometry)) return;
+    if (!object || object.name === 'Base terrain' || object.userData?.baseLayer) return;
+    const matKey = Array.isArray(object.material) ? '' : (object.material?.userData?.vtKey ?? '');
+    if (matKey !== 'tile:landcover') return;
+    const pos = (snapshot ?? geometry)?.attributes?.position;
+    const arr = pos && !pos.isInterleavedBufferAttribute ? pos.array : null;
+    const n = pos?.count ?? 0;
+    if (!arr || n < 16) return;
+    terrainState.splattedGeos.add(geometry);
+
+    const [minX, minZ, maxX, maxZ] = terrainState.bounds;
+    const invX = (terrainState.width - 1) / (maxX - minX);
+    const invZ = (terrainState.height - 1) / (maxZ - minZ);
+    const e = object.matrixWorld?.elements;
+    const ox = e ? e[12] : 0, oy = e ? e[13] : 0, oz = e ? e[14] : 0;
+
+    let tx0 = terrainState.width, ty0 = terrainState.height, tx1 = -1, ty1 = -1;
+    for (let i = 0; i < n; i++) {
+      const ix = Math.round((arr[i * 3] + ox - minX) * invX);
+      const iz = Math.round((arr[i * 3 + 2] + oz - minZ) * invZ);
+      if (ix < 0 || ix >= terrainState.width || iz < 0 || iz >= terrainState.height) continue;
+      if (ix < tx0) tx0 = ix; if (ix > tx1) tx1 = ix;
+      if (iz < ty0) ty0 = iz; if (iz > ty1) ty1 = iz;
+    }
+    if (tx1 < tx0 || ty1 < ty0) return;
+    const w = tx1 - tx0 + 1, h = ty1 - ty0 + 1;
+    if (w > 128 || h > 128) return; // guard against abnormally huge non-tile meshes
+
+    const sum = new Float32Array(w * h);
+    const cnt = new Uint16Array(w * h);
+    for (let i = 0; i < n; i++) {
+      const ix = Math.round((arr[i * 3] + ox - minX) * invX) - tx0;
+      const iz = Math.round((arr[i * 3 + 2] + oz - minZ) * invZ) - ty0;
+      if (ix < 0 || ix >= w || iz < 0 || iz >= h) continue;
+      const k = iz * w + ix;
+      sum[k] += arr[i * 3 + 1] + oy;
+      cnt[k]++;
+    }
+    const stepX = (maxX - minX) / (terrainState.width - 1);
+    const stepZ = (maxZ - minZ) / (terrainState.height - 1);
+    for (let iz = 0; iz < h; iz++) {
+      for (let ix = 0; ix < w; ix++) {
+        const k = iz * w + ix;
+        if (cnt[k] > 0) sum[k] /= cnt[k];
+        else sum[k] = sampleBaseFallback(minX + (tx0 + ix) * stepX, minZ + (ty0 + iz) * stepZ);
+      }
+    }
+    device.queue.writeTexture?.(
+      {texture: terrainState.tex, origin: [tx0, ty0, 0]},
+      sum,
+      {bytesPerRow: w * 4, rowsPerImage: h},
+      [w, h],
+    );
+  }
 
   function growBuf(key, label, needBytes) {
     const capKey = `${key}Cap`, bytesKey = `${key}Bytes`;
@@ -275,26 +669,48 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     device.queue.writeBuffer(gpu.ownerBits, 0, words);
   }
 
-  // Massing live-uniform probe (owner leaf mask & night state) and distant street lamp loader.
-  let massUniforms = null, massThree = null, lastLeafVersion = -1;
-  let distantLampsLoaded = false, skyDomeSun = null, skyThree = null;
+  // Massing live-uniform probe (owner leaf mask & night state), cached group refs (ZERO per-frame scene walk!).
+  let massUniforms = null, massThree = null, massGroup = null, lastLeafVersion = -1;
+  let distantLampsLoaded = false, skyDomeSun = null, skyThree = null, baseTerrainMesh = null;
+
+  function findDirectChild(parent, name) {
+    const ch = parent?.children;
+    if (!ch) return null;
+    for (let i = 0; i < ch.length; i++) if (ch[i]?.name === name) return ch[i];
+    return null;
+  }
 
   function probeSceneExtras(threeScene) {
     if (!threeScene) return;
     if (skyThree !== threeScene) {
       skyThree = threeScene;
-      skyDomeSun = threeScene.getObjectByName?.('Sky dome')?.material?.uniforms?.sunDirection ?? null;
+      const dome = findDirectChild(threeScene, 'Sky dome') ?? threeScene.getObjectByName?.('Sky dome');
+      skyDomeSun = dome?.material?.uniforms?.sunDirection ?? null;
+      baseTerrainMesh = null;
     }
     if (massThree !== threeScene) {
       massThree = threeScene;
+      massGroup = null;
       massUniforms = null;
       lastLeafVersion = -1;
       distantLampsLoaded = false;
     }
-    const group = threeScene.getObjectByName?.('City massing (M)');
-    if (!group) return;
+    if (!terrainState.tex && !baseTerrainMesh) {
+      const baseGroup = findDirectChild(threeScene, 'Base layer (L0)');
+      const bm = baseGroup ? findDirectChild(baseGroup, 'Base terrain') : findDirectChild(threeScene, 'Base terrain');
+      if (bm) {
+        baseTerrainMesh = bm;
+        extractTerrainFromBaseMesh(bm);
+      }
+    }
+    if (!massGroup || massGroup.parent !== threeScene) {
+      massGroup = findDirectChild(threeScene, 'City massing (M)');
+      if (!massGroup) return;
+    }
     if (!massUniforms) {
-      for (const child of group.children ?? []) {
+      const ch = massGroup.children ?? [];
+      for (let i = 0; i < ch.length; i++) {
+        const child = ch[i];
         const mat = child.material;
         if (mat?.uniforms?.massLeaves) { massUniforms = mat.uniforms; break; }
         if (typeof mat?.onBeforeCompile === 'function' && (mat.name?.startsWith?.('massing') || child.userData?.massing)) {
@@ -307,7 +723,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       }
     }
     if (!distantLampsLoaded) {
-      const pts = group.getObjectByName?.('Distant street lights');
+      const pts = findDirectChild(massGroup, 'Distant street lights');
       const posAttr = pts?.geometry?.attributes?.position;
       const arr = posAttr?.data?.array ?? posAttr?.array;
       if (arr instanceof Int16Array && arr.length >= 4 && (arr.length % 4) === 0) {
@@ -327,6 +743,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       lastLeafVersion = leafTex.version;
       const r = massUniforms.massLeafRect?.value;
       const f = massUniforms.massFrame?.value;
+      if (f) terrainState.frameCenter = [f.x, f.y];
       const words = packOwnerBits({
         frame: f ? [f.x, f.y] : [0, 0],
         chunkSize: massUniforms.massChunk?.value ?? 2000,
@@ -338,16 +755,19 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     }
   }
 
-  // Saved attribute typed arrays for VT36 geometries pre-uploaded via gpu-upload.js proxy meshes
-  // (which lack userData.entries/ends). Deferred until the real mesh enters draws so CRC-32 featureKeys pack once.
-  const deferredProxyAttrs = new WeakMap(); // BufferGeometry -> Array<[attrSource, TypedArray]>
+  // Captured CPU attribute snapshots for geometries with Tyaicoon custom onUploadCallback (releaseArray).
+  // After frame 0, geometries NEVER stall with synchronous drainEntry() — they queue with `sourceGeometry`
+  // under a strict <= 0.8 ms/frame budget and upload incrementally inside pool.update() (<= 0.55 ms / 4 MiB).
+  const deferredSnapshots = new WeakMap(); // BufferGeometry -> snapshotGeometry
+  const rejectedGeos = new WeakSet();      // geometries that cannot be enqueued (avoid infinite per-frame retries)
+  const buildingMetaByGeo = new WeakMap(); // BufferGeometry -> {keys: Uint32Array, minY, maxY, isRoof}
 
-  // Drain a geometry to resident before Tyaicoon's onUploadCallback nulls its CPU typed arrays.
+  // Drain a geometry to resident (used ONLY on cold-start frame 0 when custom onUploadCallback would free arrays).
   function drainEntry(entry) {
     poolFreezeTime = now();
     try {
       for (let guard = 0; guard < 256 && entry.state !== 'resident' && entry.state !== 'released' && entry.state !== 'retiring'; guard++) {
-        const res = pools.geometry.update({camera: entry.center});
+        const res = pools.geometry.update({camera: entry.center, uploadMs: 1000, uploadBytes: 256 * 1024 * 1024});
         if (!res.steps && !res.completed) break;
       }
     } finally {
@@ -355,72 +775,119 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     }
   }
 
-  function uploadGeometry(geometry, object) {
-    if (!geometry?.attributes?.position || object?.isPoints) return;
+  function stashDeferredSnapshot(geometry) {
+    if (deferredSnapshots.has(geometry)) return true;
+    const snap = snapshotGeometry(geometry);
+    if (!snap) return false;
+    deferredSnapshots.set(geometry, snap);
+    const drop = () => { deferredSnapshots.delete(geometry); geometry.removeEventListener?.('dispose', drop); };
+    geometry.addEventListener?.('dispose', drop);
+    return true;
+  }
+
+  function enqueueGeometry(geometry, object) {
     const existing = pools.geometry.get(geometry);
-    if (existing?.state === 'resident') return;
-
-    const saved = deferredProxyAttrs.get(geometry);
-    const keyOpts = featureKeysFor(geometry, object);
-    const pos = geometry.attributes.position;
+    if (existing) return existing;
+    if (rejectedGeos.has(geometry)) return null;
+    const snap = deferredSnapshots.get(geometry) ?? null;
+    const src = snap ?? geometry;
+    const pos = src?.attributes?.position;
+    if (!pos || !(pos.count > 0)) { rejectedGeos.add(geometry); return null; }
     const posArr = pos.isInterleavedBufferAttribute ? pos.data?.array : pos.array;
-    const isVm16 = posArr instanceof Int16Array && !pos.normalized;
-
-    // Pre-upload proxy (drawRange.count === 0) or live streaming VT36 mesh (frameIndex > 0) with custom onUpload:
-    // stash typed arrays before Tyaicoon's releaseArray replaces attr.array with a 1-element stub, then pack
-    // incrementally under a per-frame time budget inside syncDraws (eliminates tile-arrival frame spikes).
-    if (!saved && !existing && !isVm16 && (geometry.drawRange?.count === 0 || frameIndex > 0)) {
-      const custom = customUploadAttrs(geometry);
-      if (custom.length > 0) {
-        deferredProxyAttrs.set(geometry, custom.map((src) => [src, src.array]));
-        return;
-      }
+    if (!posArr) { rejectedGeos.add(geometry); return null; }
+    const idx = src.index;
+    if (idx) {
+      const idxArr = idx.isInterleavedBufferAttribute ? idx.data?.array : idx.array;
+      if (!idxArr || !(idx.count > 0)) { rejectedGeos.add(geometry); return null; }
     }
-
-    if (!saved) {
-      if (!posArr || !(pos.count > 0)) return;
-      const idx = geometry.index;
-      if (idx) {
-        const idxArr = idx.isInterleavedBufferAttribute ? idx.data?.array : idx.array;
-        if (!idxArr || !(idx.count > 0)) return;
-      }
+    const metaBox = {meta: null};
+    const keyOpts = featureKeysFor(src, object, metaBox);
+    if (metaBox.meta) {
+      buildingMetaByGeo.set(geometry, metaBox.meta);
+      registerBuildingMesh(geometry, object, metaBox.meta);
     }
+    splatDetailTerrain(geometry, snap, object);
 
-    // Temporarily restore saved arrays (if deferred from proxy pre-upload), pack with real featureKeys, then drop refs.
-    const stubs = saved ? saved.map(([src]) => src.array) : null;
-    if (saved) for (const [src, arr] of saved) src.array = arr;
+    const opts = snap ? {...(keyOpts ?? {}), sourceGeometry: snap} : (keyOpts ?? {});
+    if (snap) deferredSnapshots.delete(geometry);
     try {
-      const entry = existing ?? pools.geometry.request(geometry, keyOpts);
-      if (entry && entry.state !== 'resident' && (saved || hasCustomOnUpload(geometry))) drainEntry(entry);
-    } catch {} finally {
-      if (saved) {
-        for (let i = 0; i < saved.length; i++) saved[i][0].array = stubs[i];
-        deferredProxyAttrs.delete(geometry);
-      }
+      const res = pools.geometry.request(geometry, opts);
+      if (!res) rejectedGeos.add(geometry);
+      return res;
+    } catch {
+      rejectedGeos.add(geometry);
+      return null;
     }
   }
 
-  // Persistent static arena for large static InstancedMeshes (> 16 instances: trees, crowns, leaf sprays, poles).
-  // Moving traffic/transit/pedestrian InstancedMeshes stay in `fastDraws` so they never churn the static arena.
+  function uploadGeometry(geometry, object) {
+    if (!geometry?.attributes?.position || object?.isPoints) return;
+    if (pools.geometry.get(geometry)) return;
+
+    const custom = hasCustomOnUpload(geometry);
+    // Proxy pre-uploads (gpu-upload.js: drawRange.count === 0 or unparented dummy Mesh without userData)
+    // lack userData.entries/ends and material keys; live frames (frameIndex > 0) must NEVER stall with
+    // synchronous drainEntry. Capture the live TypedArrays before Tyaicoon's releaseArray() replaces
+    // attr.array with a 1-element stub, then enqueue with the real Mesh inside syncDraws.
+    const isProxy = !object?.parent || geometry.drawRange?.count === 0;
+    if (custom && (isProxy || frameIndex > 0)) {
+      stashDeferredSnapshot(geometry);
+      return;
+    }
+    if (isProxy || frameIndex > 0) {
+      return;
+    }
+    // Cold-start frame 0 with a real scene Mesh: pack immediately; drain only if custom onUploadCallback frees arrays.
+    const entry = enqueueGeometry(geometry, object);
+    if (entry && entry.state !== 'resident' && custom) drainEntry(entry);
+  }
+
+  // Persistent static arena for large static InstancedMeshes (> 16 instances: trees, crowns, leaf sprays, poles),
+  // plus a zero-alloc per-object cache for static non-instanced tile/massing meshes (buildings, roads, ground).
   const MAX_STATIC_INSTANCES = 750_000;
-  const MAX_DRAIN_MS_PER_FRAME = 1.8;
+  const MAX_DEFER_MS_PER_FRAME = 0.35;
+  const MAX_ENQUEUE_PER_FRAME = 2;
   const EMPTY_SYNC_SCENE = {children: [], add() {}};
   let instCache = new WeakMap();
+  let staticMeshCache = new WeakMap();
   let staticInstNext = 0, staticOrigNext = 0;
 
-  function isDynamicInstanced(obj) {
+  const dynamicCache = new WeakMap();
+  function isDynamicObject(obj) {
+    let hit = dynamicCache.get(obj);
+    if (hit !== undefined) return hit;
+    hit = false;
     for (let o = obj; o; o = o.parent) {
       const n = o.name;
       if (!n) continue;
       if (n.startsWith('Road traffic') || n.startsWith('Far road traffic') || n.startsWith('Far traffic')
-          || n.startsWith('Scheduled ') || n === 'Pedestrians on crossings') return true;
+          || n.startsWith('Scheduled ') || n === 'Pedestrians on crossings'
+          || n === 'transit shadow stand-ins' || n === 'Fountains') {
+        hit = true;
+        break;
+      }
     }
-    return false;
+    dynamicCache.set(obj, hit);
+    return hit;
   }
+
+  const vegCache = new WeakMap();
+  function isVegetationObject(obj) {
+    let hit = vegCache.get(obj);
+    if (hit !== undefined) return hit;
+    hit = false;
+    for (let o = obj; o; o = o.parent) {
+      if (o.name === 'Vegetation') { hit = true; break; }
+    }
+    vegCache.set(obj, hit);
+    return hit;
+  }
+
   let staticOriginsWorld = new Float64Array(3 * 256);
   let staticDirtyUploads = [];
   let mergeRecBuf = new ArrayBuffer(DRAW_RECORD_BYTES * 256);
   let mergeInstBuf = new ArrayBuffer(INSTANCE_BYTES * 256);
+  let mergeOrigins = new Float64Array(3 * 256);
   const ensureBuf = (buf, need) => {
     if (need <= buf.byteLength) return buf;
     let sz = buf.byteLength;
@@ -444,16 +911,60 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     staticDirtyUploads = [];
   }
 
-  function getCachedInstanced(obj, entry, threeScene, threeCamera, facade) {
-    const e = obj.matrixWorld.elements;
-    const matVis = Array.isArray(obj.material)
-      ? obj.material.map((m) => (m?.visible !== false ? '1' : '0')).join('')
-      : (obj.material?.visible !== false ? '1' : '0');
-    const key = `${obj.count}:${obj.instanceMatrix?.version ?? 0}:${obj.instanceColor?.version ?? -1}:${e[12]}:${e[13]}:${e[14]}:${e[0]}:${e[5]}:${e[10]}:${entry.baseVertex}:${entry.firstIndex}:${matVis}`;
-    const hit = instCache.get(obj);
-    if (hit && hit.key === key) return hit;
+  function materialVisMask(mat) {
+    if (!Array.isArray(mat)) return mat?.visible !== false ? 1 : 0;
+    let mask = 0;
+    for (let i = 0; i < mat.length && i < 30; i++) {
+      if (mat[i]?.visible !== false) mask |= (1 << i);
+    }
+    return mask;
+  }
 
-    const s = sceneSync.frame(EMPTY_SYNC_SCENE, threeCamera, {draws: [obj], renderer: facade ?? null});
+  function computeExtraFlag(d) {
+    if (d.bin === BIN.VM16_MASSING) {
+      const mn = d.material?.name ?? '';
+      if (mn === 'massing ground' || mn === 'massing canopy' || d.material?.defines?.MASS_GROUND !== undefined) {
+        return OP_FLAG.MASS_GROUND;
+      }
+    } else if (d.bin === BIN.FOLIAGE) {
+      const on = d.object?.name ?? '';
+      if (on.endsWith(' impostors')) return LOD_KIND.IMPOSTOR << LOD_KIND_SHIFT;
+      if (on.endsWith(' leaf sprays')) return LOD_KIND.CARDS << LOD_KIND_SHIFT;
+    } else if (d.bin === BIN.WATER) {
+      if (d.object && d.object.bin !== BIN.WATER) d.object.bin = BIN.WATER;
+    } else if (d.object?.name === 'Base terrain' || d.object?.userData?.baseLayer) {
+      return OP_FLAG.BASE_TERRAIN;
+    }
+    return 0;
+  }
+
+  const singleDrawArg = [null];
+
+  function getCachedInstanced(obj, entry, threeCamera, facade) {
+    const e = obj.matrixWorld.elements;
+    const imVer = obj.instanceMatrix?.version ?? 0;
+    const icVer = obj.instanceColor?.version ?? -1;
+    const matVis = materialVisMask(obj.material);
+    const hit = instCache.get(obj);
+    if (hit && hit.count === obj.count && hit.imVer === imVer && hit.icVer === icVer
+        && hit.baseVertex === entry.baseVertex && hit.firstIndex === entry.firstIndex && hit.matVis === matVis
+        && hit.e12 === e[12] && hit.e13 === e[13] && hit.e14 === e[14]
+        && hit.e0 === e[0] && hit.e5 === e[5] && hit.e10 === e[10]) {
+      return hit;
+    }
+    // Self-learning dynamic demotion: if an InstancedMesh mutates count/matrix > 2 times (e.g. Vegetation LOD),
+    // promote it to fastDraws so it never leaks static arena slots or triggers rebuild spikes.
+    if (hit && hit.baseVertex === entry.baseVertex && hit.firstIndex === entry.firstIndex) {
+      hit.misses = (hit.misses ?? 0) + 1;
+      if (hit.misses >= 2) {
+        dynamicCache.set(obj, true);
+        instCache.delete(obj);
+        return null;
+      }
+    }
+
+    singleDrawArg[0] = obj;
+    const s = sceneSync.frame(EMPTY_SYNC_SCENE, threeCamera, {draws: singleDrawArg, renderer: facade ?? null});
     const recCount = s.recordCount, instCount = s.instanceCount;
     let instBase, instCap, origBase, origCap;
     if (hit && instCount <= hit.instCap && recCount <= hit.origCap) {
@@ -470,7 +981,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     const instU32 = new Uint32Array(instances.buffer);
     const NO_INST = WGSL_CONSTANTS.NO_INSTANCE;
 
-    // Pre-patch permanent originIndex, prevOrigin, and firstInst once per tile/mesh load.
+    // Pre-patch permanent originIndex, prevOrigin, firstInst, and extra slotFlags once per mesh load.
     for (let r = 0; r < recCount; r++) {
       const localFirst = recU32[r * 16 + 8];
       const localCount = recU32[r * 16 + 9];
@@ -478,6 +989,8 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       recU32[r * 16 + 4] = origIdx;
       recU32[r * 16 + 8] = localFirst === NO_INST ? NO_INST : instBase + localFirst;
       recU32[r * 16 + 14] = origIdx;
+      const extra = computeExtraFlag(s.draws[r]);
+      if (extra) recU32[r * 16 + 11] = (recU32[r * 16 + 11] | extra) >>> 0;
       if (localFirst !== NO_INST) {
         for (let k = 0; k < localCount; k++) instU32[(localFirst + k) * 16 + 12] = origIdx;
       }
@@ -493,8 +1006,13 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     }
 
     const entryObj = {
-      key, instBase, instCap, origBase, origCap,
+      count: obj.count, imVer, icVer, baseVertex: entry.baseVertex, firstIndex: entry.firstIndex, matVis,
+      e0: e[0], e5: e[5], e10: e[10], e12: e[12], e13: e[13], e14: e[14],
+      instBase, instCap, origBase, origCap, misses: hit?.misses ?? 0,
       recordCount: recCount, instanceCount: instCount,
+      isFoliage: recCount > 0 && s.binStart[BIN.FOLIAGE + 1] > s.binStart[BIN.FOLIAGE],
+      cx: recCount > 0 ? s.origins[0] + (obj.boundingSphere?.center?.x ?? 0) : e[12],
+      cz: recCount > 0 ? s.origins[2] + (obj.boundingSphere?.center?.z ?? 0) : e[14],
       records, instances, draws: s.draws.slice(), binStart: new Uint32Array(s.binStart),
     };
     instCache.set(obj, entryObj);
@@ -502,135 +1020,376 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     return entryObj;
   }
 
+  // Zero-alloc per-object cache for static non-instanced meshes (buildings, roads, plazas, massing, terrain).
+  function getCachedStaticMesh(obj, entry, threeCamera, facade) {
+    const e = obj.matrixWorld.elements;
+    const matVis = materialVisMask(obj.material);
+    const dr = obj.geometry.drawRange;
+    const drStart = dr?.start ?? 0, drCount = dr?.count ?? -1;
+    const matColor = !Array.isArray(obj.material) && obj.material?.color ? obj.material.color.getHex() : -1;
+    const hit = staticMeshCache.get(obj);
+    if (hit && hit.baseVertex === entry.baseVertex && hit.firstIndex === entry.firstIndex && hit.matVis === matVis
+        && hit.drStart === drStart && hit.drCount === drCount && hit.matColor === matColor
+        && hit.e12 === e[12] && hit.e13 === e[13] && hit.e14 === e[14]
+        && hit.e0 === e[0] && hit.e5 === e[5] && hit.e10 === e[10]) {
+      return hit;
+    }
+    if (hit && hit.baseVertex === entry.baseVertex && hit.firstIndex === entry.firstIndex) {
+      hit.misses = (hit.misses ?? 0) + 1;
+      if (hit.misses >= 2) {
+        dynamicCache.set(obj, true);
+        staticMeshCache.delete(obj);
+        return null;
+      }
+    }
+
+    singleDrawArg[0] = obj;
+    const s = sceneSync.frame(EMPTY_SYNC_SCENE, threeCamera, {draws: singleDrawArg, renderer: facade ?? null});
+    const recCount = s.recordCount, instCount = s.instanceCount;
+    const records = recCount ? new Uint8Array(s.records.slice(0, recCount * DRAW_RECORD_BYTES)) : null;
+    const instances = instCount ? new Uint8Array(s.instances.slice(0, instCount * INSTANCE_BYTES)) : null;
+    const recU32 = records ? new Uint32Array(records.buffer) : null;
+    const instU32 = instances ? new Uint32Array(instances.buffer) : null;
+    const origins = recCount ? new Float64Array(s.origins) : null;
+    if (recU32) {
+      for (let r = 0; r < recCount; r++) {
+        const extra = computeExtraFlag(s.draws[r]);
+        if (extra) recU32[r * 16 + 11] = (recU32[r * 16 + 11] | extra) >>> 0;
+      }
+    }
+    const bs = obj.geometry.boundingSphere;
+    const entryObj = {
+      baseVertex: entry.baseVertex, firstIndex: entry.firstIndex, matVis, drStart, drCount, matColor,
+      e0: e[0], e5: e[5], e10: e[10], e12: e[12], e13: e[13], e14: e[14], misses: hit?.misses ?? 0,
+      recordCount: recCount, instanceCount: instCount,
+      isFoliage: recCount > 0 && s.binStart[BIN.FOLIAGE + 1] > s.binStart[BIN.FOLIAGE],
+      hasWire: recCount > 0 && s.draws.some((d) => d.slot === SLOT['wire']),
+      cx: e[12] + (bs?.center?.x ?? 0),
+      cz: e[14] + (bs?.center?.z ?? 0),
+      records, instances, recU32, instU32, origins, draws: s.draws.slice(), binStart: new Uint32Array(s.binStart),
+    };
+    staticMeshCache.set(obj, entryObj);
+    return entryObj;
+  }
+
+  // Crowns resident chunk coverage (exposes scene.crownsResident & suppresses overlapping Tyaicoon blob trees).
+  let crownsPassRef = null;
+  let lastCrownsVer = -1, lastCrownsArch = false;
+  const crownChunkSet = new Set();
+  let crownChunkSizeM = 2000;
+
+  function syncCrownsCoverage() {
+    const crownsApi = pools.renderAssets?.crowns ?? null;
+    const ver = crownsApi?.version ?? -1;
+    const archReady = Boolean(crownsPassRef?.archetypesReady);
+    if (ver === lastCrownsVer && archReady === lastCrownsArch && scene.crownsCoverage) return;
+    lastCrownsVer = ver;
+    lastCrownsArch = archReady;
+    crownChunkSet.clear();
+    const chunks = crownsApi?.getResidentChunks?.() ?? [];
+    crownChunkSizeM = crownsApi?.chunkSizeM ?? 2000;
+    for (let i = 0; i < chunks.length; i++) {
+      crownChunkSet.add(`${chunks[i].column},${chunks[i].row}`);
+    }
+    const resident = chunks.length > 0;
+    scene.crownsResident = resident;
+    scene.crownsCoverage = {
+      version: ver,
+      count: chunks.length,
+      chunkSizeM: crownChunkSizeM,
+      archetypesReady: archReady,
+      contains(x, z) {
+        if (!crownChunkSet.size) return false;
+        const col = Math.floor(x / crownChunkSizeM);
+        const row = Math.floor(z / crownChunkSizeM);
+        return crownChunkSet.has(`${col},${row}`);
+      },
+    };
+  }
+
+  // Incremental resident detail-building elevation registry (updated ONLY on tile load/dispose — ZERO per-frame work!).
+  const registeredBuildingGeos = new Map(); // BufferGeometry -> {wy, meta}
+  let activeBuildingsVer = 0;
+  let activeBuildingsDirty = false;
+  const activeBuildingsMap = new Map();
+
+  function registerBuildingMesh(geometry, object, meta) {
+    if (registeredBuildingGeos.has(geometry)) return;
+    const wy = object?.matrixWorld?.elements?.[13] ?? 0;
+    registeredBuildingGeos.set(geometry, {wy, meta});
+    const {keys, minY, maxY, isRoof} = meta;
+    for (let k = 0; k < keys.length; k++) {
+      const fkey = keys[k];
+      const lo = minY[k] + wy;
+      const hi = maxY[k] + wy;
+      // rec = [wallBaseY (lowest vertex), wallTopY (highest wall/building vertex), hasWall]
+      let rec = activeBuildingsMap.get(fkey);
+      if (!rec) {
+        rec = [lo, hi, isRoof ? 0 : 1];
+        activeBuildingsMap.set(fkey, rec);
+      } else {
+        if (lo < rec[0]) rec[0] = lo;
+        if (hi > rec[1]) rec[1] = hi;
+        if (!isRoof) rec[2] = 1;
+      }
+    }
+    activeBuildingsVer++;
+    scene.activeBuildings = {version: activeBuildingsVer, count: activeBuildingsMap.size, map: activeBuildingsMap};
+    const onDispose = () => {
+      geometry.removeEventListener?.('dispose', onDispose);
+      if (registeredBuildingGeos.delete(geometry)) activeBuildingsDirty = true;
+    };
+    geometry.addEventListener?.('dispose', onDispose);
+  }
+
+  function flushDisposedBuildings() {
+    if (!activeBuildingsDirty) return;
+    activeBuildingsDirty = false;
+    activeBuildingsMap.clear();
+    for (const {wy, meta} of registeredBuildingGeos.values()) {
+      const {keys, minY, maxY, isRoof} = meta;
+      for (let k = 0; k < keys.length; k++) {
+        const fkey = keys[k];
+        const lo = minY[k] + wy;
+        const hi = maxY[k] + wy;
+        let rec = activeBuildingsMap.get(fkey);
+        if (!rec) {
+          rec = [lo, hi, isRoof ? 0 : 1];
+          activeBuildingsMap.set(fkey, rec);
+        } else {
+          if (lo < rec[0]) rec[0] = lo;
+          if (hi > rec[1]) rec[1] = hi;
+          if (!isRoof) rec[2] = 1;
+        }
+      }
+    }
+    activeBuildingsVer++;
+    scene.activeBuildings = {version: activeBuildingsVer, count: activeBuildingsMap.size, map: activeBuildingsMap};
+  }
+
+  // Reusable per-frame scratch arrays (zero GC churn inside syncDraws).
+  const fastDraws = [];
+  const cachedInstList = [];
+  const cachedStaticByBin = Array.from({length: BIN.COUNT}, () => []);
+  const mergedDrawsScratch = [];
+  const mergedFastDrawsScratch = [];
+  const mergedBinStart = new Uint32Array(BIN.COUNT + 1);
+  const EMPTY_ORIGINS = new Float64Array(0);
+  const EMPTY_BIN_START = new Uint32Array(BIN.COUNT + 1);
+
   function syncDraws(threeScene, threeCamera, draws, facade) {
+    syncCrownsCoverage();
+    flushDisposedBuildings();
     if (!draws.length) {
       return sceneSync.frame(threeScene, threeCamera, {renderer: facade ?? null});
     }
     if (staticInstNext > MAX_STATIC_INSTANCES) resetStaticArena();
 
-    const drainStart = now();
+    const deferStart = now();
     const coldStart = !lastSynced || lastSynced.recordCount === 0;
-    const fastDraws = [];
-    const cachedList = [];
+    const suppressTrees = Boolean(scene.crownsResident && scene.crownsCoverage?.archetypesReady);
+    fastDraws.length = 0;
+    cachedInstList.length = 0;
+    let staticRecs = 0, staticInsts = 0, enqueuedThisFrame = 0;
+    for (let b = 0; b < BIN.COUNT; b++) cachedStaticByBin[b].length = 0;
+
     for (let i = 0; i < draws.length; i++) {
       const obj = draws[i];
       if (!obj || obj.name === 'Tile edge skirt') continue;
-      if (obj.geometry && !pools.geometry.get(obj.geometry)) {
-        if (deferredProxyAttrs.has(obj.geometry)) {
-          if (coldStart || (now() - drainStart) < MAX_DRAIN_MS_PER_FRAME) {
-            uploadGeometry(obj.geometry, obj);
-          } else {
-            continue;
-          }
-        } else {
-          uploadGeometry(obj.geometry, obj);
-        }
+      const geo = obj.geometry;
+      if (!geo) continue;
+
+      // Early skip covered synthetic Tyaicoon vegetation (including synthetic Tree pits) BEFORE enqueueing/packing!
+      if (suppressTrees && isVegetationObject(obj)) {
+        if (scene.crownsCoverage.count >= 4) continue;
+        const e = obj.matrixWorld.elements;
+        const bs = (obj.isInstancedMesh ? obj.boundingSphere : null) ?? geo.boundingSphere;
+        const cx = e[12] + (bs?.center?.x ?? 0);
+        const cz = e[14] + (bs?.center?.z ?? 0);
+        if (scene.crownsCoverage.contains(cx, cz)) continue;
       }
-      if (obj.isInstancedMesh && obj.count > 16 && obj.geometry && !isDynamicInstanced(obj)) {
-        const entry = pools.geometry.get(obj.geometry);
-        if (entry?.state === 'resident') {
-          const cached = getCachedInstanced(obj, entry, threeScene, threeCamera, facade);
-          if (cached.recordCount > 0) cachedList.push(cached);
+
+      let entry = pools.geometry.get(geo);
+      if (!entry) {
+        if (rejectedGeos.has(geo)) continue;
+        if (coldStart || (enqueuedThisFrame < MAX_ENQUEUE_PER_FRAME && (now() - deferStart) < MAX_DEFER_MS_PER_FRAME)) {
+          entry = enqueueGeometry(geo, obj);
+          if (entry && coldStart && entry.state !== 'resident' && hasCustomOnUpload(geo)) drainEntry(entry);
+          enqueuedThisFrame++;
+        } else {
           continue;
         }
+      } else if (!registeredBuildingGeos.has(geo) && (obj.userData?.entries || obj.userData?.feature?.id != null)) {
+        const metaBox = {meta: null};
+        featureKeysFor(deferredSnapshots.get(geo) ?? geo, obj, metaBox);
+        if (metaBox.meta) {
+          buildingMetaByGeo.set(geo, metaBox.meta);
+          registerBuildingMesh(geo, obj, metaBox.meta);
+        }
+      }
+      if (!entry || entry.state !== 'resident') {
+        if (coldStart) fastDraws.push(obj);
+        continue;
+      }
+
+      if (obj.isInstancedMesh && obj.count > 16 && !isDynamicObject(obj)) {
+        const cached = getCachedInstanced(obj, entry, threeCamera, facade);
+        if (!cached) { fastDraws.push(obj); continue; }
+        if (cached.recordCount > 0) cachedInstList.push(cached);
+        continue;
+      }
+      if (!obj.isInstancedMesh && !isDynamicObject(obj)) {
+        const cached = getCachedStaticMesh(obj, entry, threeCamera, facade);
+        if (!cached) { fastDraws.push(obj); continue; }
+        if (cached.recordCount > 0) {
+          if (cached.hasWire) {
+            fastDraws.push(obj); // let sceneSync keep overhead trolley wire polylines updated
+            continue;
+          }
+          staticRecs += cached.recordCount;
+          staticInsts += cached.instanceCount;
+          // Fast single-bin bucketing (99.9% of static meshes have 1 bin) avoids 6xN inner scans!
+          for (let b = 0; b < BIN.COUNT; b++) {
+            if (cached.binStart[b + 1] > cached.binStart[b]) cachedStaticByBin[b].push(cached);
+          }
+        }
+        continue;
       }
       fastDraws.push(obj);
     }
+
     const fast = fastDraws.length
       ? sceneSync.frame(EMPTY_SYNC_SCENE, threeCamera, {draws: fastDraws, renderer: facade ?? null})
       : {
           records: mergeRecBuf, recordCount: 0, instances: mergeInstBuf, instanceCount: 0,
-          origins: new Float64Array(0), binStart: new Uint32Array(BIN.COUNT + 1), draws: [], skipped: {},
+          origins: EMPTY_ORIGINS, binStart: EMPTY_BIN_START, draws: [], skipped: {}, transit: null,
         };
-    if (!cachedList.length) return fast;
 
-    let staticRecs = 0;
-    for (let c = 0; c < cachedList.length; c++) staticRecs += cachedList[c].recordCount;
-    const totalRecs = staticRecs + fast.recordCount;
-    const totalInsts = staticInstNext + fast.instanceCount;
-    mergeRecBuf = ensureBuf(mergeRecBuf, totalRecs * DRAW_RECORD_BYTES);
+    if (!cachedInstList.length && staticRecs === 0) {
+      patchRecordFlags(fast);
+      return fast;
+    }
+
+    // Patch flags only on the small dynamic `fast` subset (cached entries already have flags pre-patched!).
+    if (fast.recordCount > 0) patchRecordFlags(fast);
+
+    let instArenaRecs = 0;
+    for (let c = 0; c < cachedInstList.length; c++) instArenaRecs += cachedInstList[c].recordCount;
+    const tailRecs = staticRecs + fast.recordCount;
+    const totalRecs = instArenaRecs + tailRecs;
+    const totalInsts = staticInstNext + staticInsts + fast.instanceCount;
+    mergeRecBuf = ensureBuf(mergeRecBuf, Math.max(1, totalRecs) * DRAW_RECORD_BYTES);
     mergeInstBuf = ensureBuf(mergeInstBuf, Math.max(1, totalInsts) * INSTANCE_BYTES);
+    mergeOrigins = ensureOrig(mergeOrigins, Math.max(1, tailRecs) * 3);
 
     const recU8 = new Uint8Array(mergeRecBuf);
     const recU32 = new Uint32Array(mergeRecBuf);
-    const instU8 = new Uint8Array(mergeInstBuf);
     const instU32 = new Uint32Array(mergeInstBuf);
-    const fastRecU8 = new Uint8Array(fast.records);
-    const fastRecU32 = new Uint32Array(fast.records);
-    const fastInstU8 = new Uint8Array(fast.instances);
+    const fastRecU32 = fast.recordCount ? new Uint32Array(fast.records, 0, fast.recordCount * 16) : null;
+    const fastInstU32 = fast.instanceCount ? new Uint32Array(fast.instances, 0, fast.instanceCount * 16) : null;
 
-    const binStart = new Uint32Array(BIN.COUNT + 1);
-    const mergedDraws = new Array(totalRecs);
+    mergedDrawsScratch.length = totalRecs;
+    mergedFastDrawsScratch.length = tailRecs;
     const NO_INST = WGSL_CONSTANTS.NO_INSTANCE;
 
     let at = 0;
+    let tailOrigAt = 0;
+    let tailInstAt = staticInstNext;
     for (let b = 0; b < BIN.COUNT; b++) {
-      binStart[b] = at;
-      for (let ci = 0; ci < cachedList.length; ci++) {
-        const c = cachedList[ci];
+      mergedBinStart[b] = at;
+      // 1. Static large InstancedMeshes (already patched with permanent static arena indices).
+      for (let ci = 0; ci < cachedInstList.length; ci++) {
+        const c = cachedInstList[ci];
         const s0 = c.binStart[b], s1 = c.binStart[b + 1];
         if (s1 <= s0) continue;
         recU8.set(c.records.subarray(s0 * DRAW_RECORD_BYTES, s1 * DRAW_RECORD_BYTES), at * DRAW_RECORD_BYTES);
-        for (let r = s0; r < s1; r++) mergedDraws[at++] = c.draws[r];
+        for (let r = s0; r < s1; r++) mergedDrawsScratch[at++] = c.draws[r];
       }
+      // 2. Cached static non-instanced meshes (word-copy, ZERO TypedArray/subarray allocations!).
+      const sList = cachedStaticByBin[b];
+      for (let ci = 0; ci < sList.length; ci++) {
+        const c = sList[ci];
+        const s0 = c.binStart[b], s1 = c.binStart[b + 1];
+        const cRec = c.recU32, cInst = c.instU32, cOrig = c.origins;
+        for (let r = s0; r < s1; r++) {
+          const srcR = r * 16, dstR = at * 16;
+          for (let w = 0; w < 16; w++) recU32[dstR + w] = cRec[srcR + w];
+          const localFirst = cRec[srcR + 8];
+          const localCount = cRec[srcR + 9];
+          const origIdx = staticOrigNext + tailOrigAt;
+          recU32[dstR + 4] = origIdx;
+          recU32[dstR + 14] = origIdx;
+          mergeOrigins[tailOrigAt * 3] = cOrig[r * 3];
+          mergeOrigins[tailOrigAt * 3 + 1] = cOrig[r * 3 + 1];
+          mergeOrigins[tailOrigAt * 3 + 2] = cOrig[r * 3 + 2];
+          mergedFastDrawsScratch[tailOrigAt] = c.draws[r];
+          tailOrigAt++;
+          if (localFirst === NO_INST) {
+            recU32[dstR + 8] = NO_INST;
+          } else {
+            recU32[dstR + 8] = tailInstAt;
+            for (let k = 0; k < localCount; k++) {
+              const sI = (localFirst + k) * 16, dI = (tailInstAt + k) * 16;
+              for (let w = 0; w < 16; w++) instU32[dI + w] = cInst[sI + w];
+              instU32[dI + 12] = origIdx;
+            }
+            tailInstAt += localCount;
+          }
+          mergedDrawsScratch[at++] = c.draws[r];
+        }
+      }
+      // 3. Dynamic draws from sceneSync.
       const fs0 = fast.binStart[b], fs1 = fast.binStart[b + 1];
       for (let r = fs0; r < fs1; r++) {
-        recU8.set(fastRecU8.subarray(r * DRAW_RECORD_BYTES, (r + 1) * DRAW_RECORD_BYTES), at * DRAW_RECORD_BYTES);
-        const localFirst = fastRecU32[r * 16 + 8];
-        const origIdx = staticOrigNext + r;
-        recU32[at * 16 + 4] = origIdx;
-        recU32[at * 16 + 8] = localFirst === NO_INST ? NO_INST : staticInstNext + localFirst;
-        recU32[at * 16 + 14] = origIdx;
-        mergedDraws[at++] = fast.draws[r];
+        const srcR = r * 16, dstR = at * 16;
+        for (let w = 0; w < 16; w++) recU32[dstR + w] = fastRecU32[srcR + w];
+        const localFirst = fastRecU32[srcR + 8];
+        const localCount = fastRecU32[srcR + 9];
+        const origIdx = staticOrigNext + tailOrigAt;
+        recU32[dstR + 4] = origIdx;
+        recU32[dstR + 14] = origIdx;
+        mergeOrigins[tailOrigAt * 3] = fast.origins[r * 3];
+        mergeOrigins[tailOrigAt * 3 + 1] = fast.origins[r * 3 + 1];
+        mergeOrigins[tailOrigAt * 3 + 2] = fast.origins[r * 3 + 2];
+        mergedFastDrawsScratch[tailOrigAt] = fast.draws[r];
+        tailOrigAt++;
+        if (localFirst === NO_INST) {
+          recU32[dstR + 8] = NO_INST;
+        } else {
+          recU32[dstR + 8] = tailInstAt;
+          if (localCount > 1) {
+            instU32.set(fastInstU32.subarray(localFirst * 16, (localFirst + localCount) * 16), tailInstAt * 16);
+            for (let k = 0; k < localCount; k++) instU32[(tailInstAt + k) * 16 + 12] = origIdx;
+          } else if (localCount === 1) {
+            const sI = localFirst * 16, dI = tailInstAt * 16;
+            for (let w = 0; w < 16; w++) instU32[dI + w] = fastInstU32[sI + w];
+            instU32[dI + 12] = origIdx;
+          }
+          tailInstAt += localCount;
+        }
+        mergedDrawsScratch[at++] = fast.draws[r];
       }
     }
-    binStart[BIN.COUNT] = at;
-
-    if (fast.instanceCount > 0) {
-      instU8.set(fastInstU8.subarray(0, fast.instanceCount * INSTANCE_BYTES), staticInstNext * INSTANCE_BYTES);
-      for (let r = 0; r < fast.recordCount; r++) {
-        const localFirst = fastRecU32[r * 16 + 8];
-        const localCount = fastRecU32[r * 16 + 9];
-        if (localFirst === NO_INST) continue;
-        const origIdx = staticOrigNext + r;
-        for (let k = 0; k < localCount; k++) instU32[(staticInstNext + localFirst + k) * 16 + 12] = origIdx;
-      }
-    }
+    mergedBinStart[BIN.COUNT] = at;
 
     return {
       records: mergeRecBuf, recordCount: totalRecs,
-      instances: mergeInstBuf, instanceCount: totalInsts,
-      origins: fast.origins, fastRecordCount: fast.recordCount, fastDraws: fast.draws,
-      binStart, draws: mergedDraws, skipped: fast.skipped, transit: fast.transit,
+      instances: mergeInstBuf, instanceCount: tailInstAt,
+      origins: mergeOrigins, fastRecordCount: tailOrigAt, fastDraws: mergedFastDrawsScratch,
+      binStart: mergedBinStart, draws: mergedDrawsScratch, skipped: fast.skipped, transit: fast.transit,
       staticInstCount: staticInstNext, staticOrigCount: staticOrigNext,
+      flagsPatched: true,
     };
   }
 
   function patchRecordFlags(synced) {
-    const dv = new DataView(synced.records);
+    if (!synced?.recordCount || synced.flagsPatched) return;
+    const recU32 = new Uint32Array(synced.records, 0, synced.recordCount * 16);
     for (let i = 0; i < synced.recordCount; i++) {
-      const d = synced.draws[i];
-      let extra = 0;
-      if (d.bin === BIN.VM16_MASSING) {
-        const mn = d.material?.name ?? '';
-        if (mn === 'massing ground' || mn === 'massing canopy' || d.material?.defines?.MASS_GROUND !== undefined) {
-          extra |= OP_FLAG.MASS_GROUND;
-        }
-      } else if (d.bin === BIN.FOLIAGE) {
-        const on = d.object?.name ?? '';
-        if (on.endsWith(' impostors')) extra |= LOD_KIND.IMPOSTOR << LOD_KIND_SHIFT;
-        else if (on.endsWith(' leaf sprays')) extra |= LOD_KIND.CARDS << LOD_KIND_SHIFT;
-      } else if (d.bin === BIN.WATER) {
-        // Expose BIN.WATER on the Three mesh so passes/water.js isWaterDraw() picks up hydrography rivers too.
-        if (d.object && d.object.bin !== BIN.WATER) d.object.bin = BIN.WATER;
-      } else if (d.object?.name === 'Base terrain' || d.object?.userData?.baseLayer) {
-        extra |= OP_FLAG.BASE_TERRAIN;
-      }
-      if (extra) {
-        const off = i * DRAW_RECORD_BYTES + REC_SLOT_FLAGS;
-        dv.setUint32(off, (dv.getUint32(off, true) | extra) >>> 0, true);
-      }
+      const extra = computeExtraFlag(synced.draws[i]);
+      if (extra) recU32[i * 16 + 11] = (recU32[i * 16 + 11] | extra) >>> 0;
     }
+    synced.flagsPatched = true;
   }
 
   function uploadOrigins(synced, cam) {
@@ -647,37 +1406,47 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     const reset = Boolean(cam.historyReset);
 
     // Static arena origins (world position constant across frames -> prevWorld === curWorld).
+    const px = pos[0], py = pos[1], pz = pos[2];
+    const ppx = prevPos[0], ppy = prevPos[1], ppz = prevPos[2];
     for (let i = 0; i < staticN; i++) {
       const ox = staticOriginsWorld[i * 3], oy = staticOriginsWorld[i * 3 + 1], oz = staticOriginsWorld[i * 3 + 2];
       const b = i * 8;
-      out[b] = ox - pos[0];
-      out[b + 1] = oy - pos[1];
-      out[b + 2] = oz - pos[2];
+      out[b] = ox - px;
+      out[b + 1] = oy - py;
+      out[b + 2] = oz - pz;
       out[b + 3] = 0;
-      out[b + 4] = ox - prevPos[0];
-      out[b + 5] = oy - prevPos[1];
-      out[b + 6] = oz - prevPos[2];
+      out[b + 4] = ox - ppx;
+      out[b + 5] = oy - ppy;
+      out[b + 6] = oz - ppz;
       out[b + 7] = 0;
     }
 
-    // Dynamic / non-arena origins.
+    // Dynamic / non-arena origins (in-place Float64Array(3) updates: zero per-frame allocations).
     const src = synced.origins;
     const dynDraws = staticN > 0 ? synced.fastDraws : synced.draws;
     for (let i = 0; i < dynN; i++) {
       const ox = src[i * 3], oy = src[i * 3 + 1], oz = src[i * 3 + 2];
       const obj = dynDraws?.[i]?.object;
-      let prev = !reset && obj ? prevOriginWorld.get(obj) : null;
-      if (!prev) prev = [ox, oy, oz];
+      let prev = obj ? prevOriginWorld.get(obj) : null;
       const b = (staticN + i) * 8;
-      out[b] = ox - pos[0];
-      out[b + 1] = oy - pos[1];
-      out[b + 2] = oz - pos[2];
+      out[b] = ox - px;
+      out[b + 1] = oy - py;
+      out[b + 2] = oz - pz;
       out[b + 3] = 0;
-      out[b + 4] = prev[0] - prevPos[0];
-      out[b + 5] = prev[1] - prevPos[1];
-      out[b + 6] = prev[2] - prevPos[2];
+      if (!reset && prev) {
+        out[b + 4] = prev[0] - ppx;
+        out[b + 5] = prev[1] - ppy;
+        out[b + 6] = prev[2] - ppz;
+      } else {
+        out[b + 4] = ox - ppx;
+        out[b + 5] = oy - ppy;
+        out[b + 6] = oz - ppz;
+      }
       out[b + 7] = 0;
-      if (obj) prevOriginWorld.set(obj, [ox, oy, oz]);
+      if (obj) {
+        if (!prev) { prev = new Float64Array(3); prevOriginWorld.set(obj, prev); }
+        prev[0] = ox; prev[1] = oy; prev[2] = oz;
+      }
     }
     device.queue.writeBuffer(gpu.origins, 0, out, 0, totalN * 8);
     return grown;
@@ -690,7 +1459,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       scene.drawBuffers = null;
       return;
     }
-    patchRecordFlags(synced);
+    if (!synced.flagsPatched) patchRecordFlags(synced);
     const recBytes = n * DRAW_RECORD_BYTES;
     const instBytes = Math.max(1, synced.instanceCount) * INSTANCE_BYTES;
     const recGrown = growBuf('records', 'drawlists/records', recBytes);
@@ -717,11 +1486,24 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       }
     }
 
-    const first = synced.draws[0]?.entry;
-    const lastD = synced.draws[n - 1]?.entry;
-    const sig = `${n}:${synced.instanceCount}:${synced.binStart.join(',')}:${pools.geometry.stats().resident}:${first?.baseVertex ?? 0}:${lastD?.baseVertex ?? 0}`;
-    if (recGrown || instGrown || origGrown || sig !== lastLayoutSig) {
-      lastLayoutSig = sig;
+    const firstBV = synced.draws[0]?.entry?.baseVertex ?? 0;
+    const lastBV = synced.draws[n - 1]?.entry?.baseVertex ?? 0;
+    const resident = pools.geometry.stats().resident;
+    let layoutChanged = recGrown || instGrown || origGrown
+      || n !== lastSigRecs || synced.instanceCount !== lastSigInsts
+      || resident !== lastSigResident || firstBV !== lastSigFirstBV || lastBV !== lastSigLastBV;
+    if (!layoutChanged) {
+      for (let b = 0; b <= BIN.COUNT; b++) {
+        if (synced.binStart[b] !== lastSigBinStart[b]) { layoutChanged = true; break; }
+      }
+    }
+    if (layoutChanged) {
+      lastSigRecs = n;
+      lastSigInsts = synced.instanceCount;
+      lastSigResident = resident;
+      lastSigFirstBV = firstBV;
+      lastSigLastBV = lastBV;
+      for (let b = 0; b <= BIN.COUNT; b++) lastSigBinStart[b] = synced.binStart[b];
       drawGen++;
     }
     scene.drawBuffers = {
@@ -741,18 +1523,40 @@ export async function createEngine({adapter, device, canvas, context, format, pa
 
   const ctx = {device, adapter, contract, targets, pools, profiler, scene, shaders, format};
   const graph = await createFrameGraph({ctx, passes, format, now});
+  crownsPassRef = graph.passes.find((p) => p.name === 'crowns') ?? null;
 
-  // Non-blocking startup fetches of optional material/render-asset/ground packs in browser contexts.
+  // Non-blocking startup fetches of optional material/render-asset/ground packs + base terrain heightfield.
   if (win?.location?.protocol?.startsWith?.('http')) {
     pools.textures.load?.().catch?.(() => {});
     pools.renderAssets.load?.().catch?.(() => {});
-    if (typeof pools.ground.load === 'function' && typeof globalThis.fetch === 'function') {
+    if (typeof globalThis.fetch === 'function') {
       const sceneParam = new URLSearchParams(win.location.search ?? '').get('scene') || '/generated/vilnius-tiles/scene.json';
       const sceneUrl = new URL(sceneParam, win.location.href);
       const baseUrl = new URL('.', sceneUrl).href;
       globalThis.fetch(sceneUrl.href)
         .then((res) => (res?.ok ? res.json() : null))
-        .then((meta) => (meta ? pools.ground.load(meta, baseUrl) : false))
+        .then((meta) => {
+          if (!meta) return false;
+          if (typeof pools.ground.load === 'function') pools.ground.load(meta, baseUrl).catch?.(() => {});
+          // Load base.terrain heightfield for 6.5M Medziu_lajos crowns (exact Vilnius elevation grid).
+          const baseFile = meta.base?.file;
+          if (baseFile) {
+            const [cx, cz] = sceneFrameCenter(meta);
+            terrainState.frameCenter = [cx, cz];
+            const baseFileUrl = new URL(baseFile, baseUrl).href;
+            globalThis.fetch(baseFileUrl)
+              .then((r) => (r?.ok ? r.json() : null))
+              .then((baseDoc) => {
+                if (!baseDoc?.terrain || !Array.isArray(baseDoc.rect) || baseDoc.rect.length !== 4) return;
+                const decoded = decodeBaseHeights(baseDoc.terrain);
+                if (!decoded) return;
+                const [x0, z0, x1, z1] = baseDoc.rect;
+                installTerrainGrid(decoded, baseDoc.terrain.columns, baseDoc.terrain.rows, [x0 - cx, z0 - cz, x1 - cx, z1 - cz]);
+              })
+              .catch(() => {});
+          }
+          return true;
+        })
         .catch(() => {});
     }
   }
@@ -762,6 +1566,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   let exposure = 1;
   const aaOff = aaOffFrom(globalThis.location?.search ?? '');   // ?aa=off: no sub-pixel jitter (post.js drops history)
   let last = null;   // last three camera rendered, for settle frames
+  let cachedSearch = null, cachedClockVal = null, cachedTimeSeason = {minute: 720, dayOfYear: 172, snow: 0, season: 'summer'};
 
   function resolveNight(sun, hasSceneExtras) {
     if (massUniforms?.massNight?.value != null) return massUniforms.massNight.value;
@@ -781,7 +1586,12 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     const t = now() / 1000;
     const search = win?.location?.search ?? globalThis.location?.search ?? '';
     const clockVal = doc?.getElementById?.('city-time')?.value ?? '';
-    const {minute, dayOfYear, snow} = timeAndSeasonFrom(search, clockVal);
+    if (search !== cachedSearch || clockVal !== cachedClockVal) {
+      cachedSearch = search;
+      cachedClockVal = clockVal;
+      cachedTimeSeason = timeAndSeasonFrom(search, clockVal);
+    }
+    const {minute, dayOfYear, snow} = cachedTimeSeason;
     const hasSceneExtras = Boolean(massUniforms || skyDomeSun || scene.lights?.length);
     const night = resolveNight(scene.sun, hasSceneExtras);
     if (hasSceneExtras) pools.lights.setNight?.(night);
@@ -796,6 +1606,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
     }, frameData);
     device.queue.writeBuffer(uniforms, 0, frameData);
 
+    const tPools0 = now();
     const firstUp = pools.geometry.update({camera: cam.position});
     if (synced) {
       // Cold-start frame only: if zero records were resident yet and uploads just finished, sync once to pick them up.
@@ -807,7 +1618,9 @@ export async function createEngine({adapter, device, canvas, context, format, pa
         }
       }
       lastSynced = synced;
+      const tUp0 = now();
       uploadSyncedBuffers(synced, cam);
+      profiler.recordCpu('engine:uploadBufs', now() - tUp0);
     } else if (isSettle && lastSynced && lastSynced.recordCount > 0) {
       // Refresh camera-relative origins on settle frames so TAA motion is exact zero.
       const grown = uploadOrigins(lastSynced, cam);
@@ -818,9 +1631,11 @@ export async function createEngine({adapter, device, canvas, context, format, pa
       }
     }
 
+    const tP2 = now();
     pools.lights.update(cam);
     pools.ground.update(cam);
     pools.renderAssets.update?.(cam);
+    profiler.recordCpu('engine:pools', (now() - tP2) + firstUp.ms);
 
     const frame = {
       index: frameIndex++, time: t, width: targets.width, height: targets.height, camera: cam, uniforms,
@@ -890,6 +1705,13 @@ export async function createEngine({adapter, device, canvas, context, format, pa
         ['ownerBits', 'drawlists/owner-bits', 'ownerBytes'],
       ]) {
         if (gpu[k]) { gpu[k].destroy?.(); untrack(label, gpu[bytesKey]); gpu[k] = null; }
+      }
+      if (terrainState.tex) {
+        terrainState.tex.destroy?.();
+        untrack('ground/terrain-height', terrainState.bytes);
+        terrainState.tex = null;
+        terrainState.view = null;
+        scene.terrainHeight = null;
       }
       uniforms.destroy?.();
       untrack('drawlists/frame', FRAME_BYTES);

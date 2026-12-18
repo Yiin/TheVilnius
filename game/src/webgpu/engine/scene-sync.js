@@ -34,6 +34,7 @@ import {track, untrack} from './device.js';
 import {LOD_KIND, LOD_KIND_SHIFT} from '../passes/foliage.js';
 
 export const FULL_WALK_FRAMES = 60;
+export const WALK_BUDGET_NODES = 256;
 
 const BUFFER_STORAGE = 0x80, BUFFER_COPY_DST = 0x8;
 const MIN_GPU_SLOTS = 64;
@@ -66,13 +67,17 @@ export function foliageLodKind(object, material = null) {
   return LOD_KIND.CROWN;
 }
 
-// Growable byte table.
+// Growable byte table with cached typed views for zero-overhead float32/uint32 packing.
 function table(stride) {
   let buffer = new ArrayBuffer(stride * 256);
   let view = new DataView(buffer);
+  let f32 = new Float32Array(buffer);
+  let u32 = new Uint32Array(buffer);
   return {
     get buffer() { return buffer; },
     get view() { return view; },
+    get f32() { return f32; },
+    get u32() { return u32; },
     reserve(count) {
       if (count * stride <= buffer.byteLength) return;
       let size = buffer.byteLength;
@@ -81,6 +86,8 @@ function table(stride) {
       new Uint8Array(next).set(new Uint8Array(buffer));
       buffer = next;
       view = new DataView(buffer);
+      f32 = new Float32Array(buffer);
+      u32 = new Uint32Array(buffer);
     },
   };
 }
@@ -340,6 +347,9 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
   let origins = new Float64Array(3 * 256);
   let originsF32 = new Float32Array(8 * 256);
   const world = new Matrix4(), local = new Matrix4(), shift = new Matrix4(), sphere = new Sphere();
+  const bins = Array.from({length: BIN.COUNT}, () => []);
+  const rangeOut = [0, 0];
+  const originTmp = [0, 0, 0];
 
   // Transit extraction state: pooled vehicles (0 per-frame GC) and cached static wire polylines.
   const vehiclePool = createVehiclePool();
@@ -417,11 +427,10 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
         while (size < nRec * 8) size *= 2;
         originsF32 = new Float32Array(size);
       }
-      const nextPrev = new WeakMap();
       for (let i = 0; i < nRec; i++) {
         const ox = out.origins[i * 3], oy = out.origins[i * 3 + 1], oz = out.origins[i * 3 + 2];
         const obj = out.draws[i]?.object;
-        const po = obj ? prevOrigins.get(obj) : null;
+        let po = obj ? prevOrigins.get(obj) : null;
         const px = po ? po[0] : ox, py = po ? po[1] : oy, pz = po ? po[2] : oz;
         const o = i * 8;
         originsF32[o] = ox - camPos[0];
@@ -432,9 +441,11 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
         originsF32[o + 5] = py - prevCam[1];
         originsF32[o + 6] = pz - prevCam[2];
         originsF32[o + 7] = 0;
-        if (obj) nextPrev.set(obj, [ox, oy, oz]);
+        if (obj) {
+          if (!po) { po = new Float64Array(3); prevOrigins.set(obj, po); }
+          po[0] = ox; po[1] = oy; po[2] = oz;
+        }
       }
-      prevOrigins = nextPrev;
       dev.queue.writeBuffer(gpuRecords, 0, out.records, 0, nRec * RECORD_BYTES);
       dev.queue.writeBuffer(gpuOrigins, 0, originsF32.buffer, 0, nRec * ORIGIN_BYTES);
     }
@@ -482,17 +493,57 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
   }
 
   // Dirty subtrees of `scene`; adds that landed under another root wait for that root's frame.
+  // Periodic full walks are amortized across frames (<= WALK_BUDGET_NODES per frame) so large city trees never stall.
+  function stepAmortizedWalk(scene, state) {
+    const stack = state.walkStack;
+    const next = state.walkNext;
+    let steps = 0;
+    while (stack.length && steps < WALK_BUDGET_NODES) {
+      const node = stack.pop();
+      steps++;
+      watch(node);
+      if (isDrawable(node)) next.add(node);
+      const children = node.children;
+      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    }
+    if (!stack.length) {
+      state.drawables = next;
+      state.walkStack = null;
+      state.walkNext = null;
+      for (const object of added) if (rootOf(object) === scene) added.delete(object);
+    }
+  }
+
   function refresh(scene, state) {
-    if (state.frame % FULL_WALK_FRAMES === 0) {
+    if (state.frame === 0) {
       state.drawables.clear();
       discover(scene, state);
       for (const object of added) if (rootOf(object) === scene) added.delete(object);
       return;
     }
+    if (state.frame % FULL_WALK_FRAMES === 0 && !state.walkStack) {
+      state.walkStack = [scene];
+      state.walkNext = new Set();
+    }
+    if (state.walkStack) {
+      stepAmortizedWalk(scene, state);
+    }
     for (const object of added) {
       const root = rootOf(object);
-      if (root === scene) { discover(object, state); added.delete(object); }
-      else if (!object.parent) added.delete(object); // detached again before any frame saw it
+      if (root === scene) {
+        discover(object, state);
+        if (state.walkNext) {
+          const stack = [object];
+          while (stack.length) {
+            const o = stack.pop();
+            if (isDrawable(o)) state.walkNext.add(o);
+            for (const c of o.children) stack.push(c);
+          }
+        }
+        added.delete(object);
+      } else if (!object.parent) {
+        added.delete(object); // detached again before any frame saw it
+      }
     }
   }
 
@@ -521,29 +572,45 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
     return draws;
   }
 
-  // Index range three would draw for (object, group), in the geometry's own index space.
+  // Index range three would draw for (object, group), in the geometry's own index space (reuses rangeOut).
   function range(object, group) {
     const geometry = object.geometry;
     const total = geometry.index ? geometry.index.count : geometry.attributes.position?.count ?? 0;
     let start = Math.max(0, geometry.drawRange?.start ?? 0);
     let end = Math.min(total, start + (geometry.drawRange?.count ?? Infinity));
     if (group) { start = Math.max(start, group.start); end = Math.min(end, group.start + group.count); }
-    return [start, Math.max(0, end - start)];
+    rangeOut[0] = start;
+    rangeOut[1] = Math.max(0, end - start);
+    return rangeOut;
   }
 
   function writeInstance(at, matrix, origin, originIndex, slot, color) {
     const v = instances.view, b = at * INSTANCE_BYTES + INSTANCE.transform, e = matrix.elements;
     // mat3x4 as three rows of the affine matrix (row r = e[r], e[r+4], e[r+8], e[r+12] - origin[r]).
-    for (let r = 0; r < 3; r++) {
-      v.setFloat32(b + r * 16, e[r], true);
-      v.setFloat32(b + r * 16 + 4, e[r + 4], true);
-      v.setFloat32(b + r * 16 + 8, e[r + 8], true);
-      v.setFloat32(b + r * 16 + 12, e[r + 12] - origin[r], true);
-    }
-    v.setUint32(at * INSTANCE_BYTES + INSTANCE.originIndex, originIndex, true);
-    v.setUint32(at * INSTANCE_BYTES + INSTANCE.featureKey, 0, true);
-    v.setUint32(at * INSTANCE_BYTES + INSTANCE.slotFlags, slot, true);
-    v.setUint32(at * INSTANCE_BYTES + INSTANCE.color, color, true);
+    v.setFloat32(b, e[0], true); v.setFloat32(b + 4, e[4], true); v.setFloat32(b + 8, e[8], true); v.setFloat32(b + 12, e[12] - origin[0], true);
+    v.setFloat32(b + 16, e[1], true); v.setFloat32(b + 20, e[5], true); v.setFloat32(b + 24, e[9], true); v.setFloat32(b + 28, e[13] - origin[1], true);
+    v.setFloat32(b + 32, e[2], true); v.setFloat32(b + 36, e[6], true); v.setFloat32(b + 40, e[10], true); v.setFloat32(b + 44, e[14] - origin[2], true);
+    const base = at * INSTANCE_BYTES;
+    v.setUint32(base + INSTANCE.originIndex, originIndex, true);
+    v.setUint32(base + INSTANCE.featureKey, 0, true);
+    v.setUint32(base + INSTANCE.slotFlags, slot, true);
+    v.setUint32(base + INSTANCE.color, color, true);
+  }
+
+  // Fast path for non-instanced meshes: avoids Matrix4 copy/multiply since origin === [e[12], e[13], e[14]].
+  function writeSingleInstance(at, e, ox, oy, oz, originIndex, slot, color) {
+    const v = instances.view, b = at * INSTANCE_BYTES + INSTANCE.transform;
+    v.setFloat32(b, e[0], true); v.setFloat32(b + 4, e[4], true); v.setFloat32(b + 8, e[8], true);
+    v.setFloat32(b + 12, e[0] * ox + e[4] * oy + e[8] * oz, true);
+    v.setFloat32(b + 16, e[1], true); v.setFloat32(b + 20, e[5], true); v.setFloat32(b + 24, e[9], true);
+    v.setFloat32(b + 28, e[1] * ox + e[5] * oy + e[9] * oz, true);
+    v.setFloat32(b + 32, e[2], true); v.setFloat32(b + 36, e[6], true); v.setFloat32(b + 40, e[10], true);
+    v.setFloat32(b + 44, e[2] * ox + e[6] * oy + e[10] * oz, true);
+    const base = at * INSTANCE_BYTES;
+    v.setUint32(base + INSTANCE.originIndex, originIndex, true);
+    v.setUint32(base + INSTANCE.featureKey, 0, true);
+    v.setUint32(base + INSTANCE.slotFlags, slot, true);
+    v.setUint32(base + INSTANCE.color, color, true);
   }
 
   function matrixMatches(cached, elements) {
@@ -692,11 +759,11 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
   }
 
   function frame(scene, camera, {draws = null, renderer = null, device: frameDevice = null, target: frameTarget = null, cameraState = null} = {}) {
-    let state = roots.get(scene);
-    if (!state) roots.set(scene, state = {drawables: new Set(), frame: 0});
-    refresh(scene, state);
-    state.frame++;
     if (!draws) {
+      let state = roots.get(scene);
+      if (!state) roots.set(scene, state = {drawables: new Set(), frame: 0, walkStack: null, walkNext: null});
+      refresh(scene, state);
+      state.frame++;
       if (scene.matrixWorldAutoUpdate === true) scene.updateMatrixWorld();
       draws = project(scene, camera, state, renderer);
     }
@@ -706,16 +773,18 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
     farTrafficSeen.length = 0;
     wireSeen.length = 0;
 
-    const bins = Array.from({length: BIN.COUNT}, () => []);
+    for (let b = 0; b < BIN.COUNT; b++) bins[b].length = 0;
     const skipped = {};
-    for (const object of draws) {
+    for (let di = 0; di < draws.length; di++) {
+      const object = draws[di];
       if (!object.geometry?.attributes?.position) continue;
       const entry = pool ? pool.request(object.geometry) : null;
       let transitTagged = false, wireTagged = false;
       eachMaterial(object, (material, group) => {
         if (material.visible === false) return;
         const c = classify(object, material);
-        const [start, count] = range(object, group);
+        const rng = range(object, group);
+        const start = rng[0], count = rng[1];
         if (c.skip) { skipped[c.skip] = (skipped[c.skip] ?? 0) + count; return; }
         if (!count || (object.isInstancedMesh && !object.count)) return;
         if (c.bin === BIN.TRANSIT && !transitTagged) { tagTransitSource(object); transitTagged = true; }
@@ -730,51 +799,92 @@ export function createSceneSync({pool = null, classify = classifyPart, device = 
     const out = [];
     for (let b = 0; b < BIN.COUNT; b++) {
       binStart[b] = recordCount;
-      for (const d of bins[b]) {
+      const list = bins[b];
+      for (let li = 0; li < list.length; li++) {
+        const d = list[li];
         const {object, entry} = d;
-        const n = object.isInstancedMesh ? object.count : 1;
+        const isInst = Boolean(object.isInstancedMesh);
+        const n = isInst ? object.count : 1;
         const at = recordCount++;
         records.reserve(recordCount);
         instances.reserve(instanceCount + n);
         if (origins.length < recordCount * 3) { const next = new Float64Array(origins.length * 2); next.set(origins); origins = next; }
 
         const e = object.matrixWorld.elements;
-        const origin = [e[12], e[13], e[14]];
-        origins.set(origin, at * 3);
-        const o = entry?.origin ?? [0, 0, 0];
-        shift.makeTranslation(o[0], o[1], o[2]);
+        const origX = e[12], origY = e[13], origZ = e[14];
+        origins[at * 3] = origX;
+        origins[at * 3 + 1] = origY;
+        origins[at * 3 + 2] = origZ;
+        const o = entry?.origin;
+        const ox = o ? o[0] : 0, oy = o ? o[1] : 0, oz = o ? o[2] : 0;
         const tint = d.material.color;
         const base = tint ? rgba8(tint.r, tint.g, tint.b) : 0xffffffff;
-        for (let i = 0; i < n; i++) {
-          world.copy(object.matrixWorld);
-          let color = base;
-          if (object.isInstancedMesh) {
-            object.getMatrixAt(i, local);
-            world.multiply(local);
-            const ic = object.instanceColor?.array;
-            if (ic) color = rgba8(ic[i * 3], ic[i * 3 + 1], ic[i * 3 + 2]);
+        if (!isInst) {
+          writeSingleInstance(instanceCount, e, ox, oy, oz, at, d.slot, base);
+        } else {
+          const ic = object.instanceColor?.array;
+          const im = object.instanceMatrix?.array;
+          const isPureTrans = im && e[0] === 1 && e[5] === 1 && e[10] === 1
+            && e[1] === 0 && e[2] === 0 && e[4] === 0 && e[6] === 0 && e[8] === 0 && e[9] === 0;
+          if (isPureTrans) {
+            const f32 = instances.f32, u32 = instances.u32;
+            const slotU32 = d.slot & 0xffff;
+            const hasShift = ox !== 0 || oy !== 0 || oz !== 0;
+            for (let i = 0; i < n; i++) {
+              const m = i * 16;
+              const o4 = (instanceCount + i) * 16;
+              const m0 = im[m], m1 = im[m + 1], m2 = im[m + 2];
+              const m4 = im[m + 4], m5 = im[m + 5], m6 = im[m + 6];
+              const m8 = im[m + 8], m9 = im[m + 9], m10 = im[m + 10];
+              f32[o4] = m0; f32[o4 + 1] = m4; f32[o4 + 2] = m8;
+              f32[o4 + 3] = hasShift ? (im[m + 12] + m0 * ox + m4 * oy + m8 * oz) : im[m + 12];
+              f32[o4 + 4] = m1; f32[o4 + 5] = m5; f32[o4 + 6] = m9;
+              f32[o4 + 7] = hasShift ? (im[m + 13] + m1 * ox + m5 * oy + m9 * oz) : im[m + 13];
+              f32[o4 + 8] = m2; f32[o4 + 9] = m6; f32[o4 + 10] = m10;
+              f32[o4 + 11] = hasShift ? (im[m + 14] + m2 * ox + m6 * oy + m10 * oz) : im[m + 14];
+              u32[o4 + 12] = at;
+              u32[o4 + 13] = slotU32;
+              u32[o4 + 14] = ic ? rgba8(ic[i * 3], ic[i * 3 + 1], ic[i * 3 + 2]) : base;
+              u32[o4 + 15] = 0;
+            }
+          } else {
+            originTmp[0] = origX; originTmp[1] = origY; originTmp[2] = origZ;
+            shift.makeTranslation(ox, oy, oz);
+            for (let i = 0; i < n; i++) {
+              world.copy(object.matrixWorld);
+              object.getMatrixAt(i, local);
+              world.multiply(local);
+              world.multiply(shift);
+              const color = ic ? rgba8(ic[i * 3], ic[i * 3 + 1], ic[i * 3 + 2]) : base;
+              writeInstance(instanceCount + i, world, originTmp, at, d.slot, color);
+            }
           }
-          world.multiply(shift);
-          writeInstance(instanceCount + i, world, origin, at, d.slot, color);
         }
 
-        if (object.isInstancedMesh) {
+        if (isInst) {
           if (!object.boundingSphere) object.computeBoundingSphere();
           sphere.copy(object.boundingSphere);
         } else {
           if (!object.geometry.boundingSphere) object.geometry.computeBoundingSphere();
           sphere.copy(object.geometry.boundingSphere);
         }
-        sphere.applyMatrix4(object.matrixWorld);
+        const sc = sphere.center;
+        const sx = e[0] * sc.x + e[4] * sc.y + e[8] * sc.z;
+        const sy = e[1] * sc.x + e[5] * sc.y + e[9] * sc.z;
+        const sz = e[2] * sc.x + e[6] * sc.y + e[10] * sc.z;
+        const m0 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+        const m1 = e[4] * e[4] + e[5] * e[5] + e[6] * e[6];
+        const m2 = e[8] * e[8] + e[9] * e[9] + e[10] * e[10];
+        const maxScale = Math.sqrt(m0 >= m1 ? (m0 >= m2 ? m0 : m2) : (m1 >= m2 ? m1 : m2));
 
         const lodKind = d.bin === BIN.FOLIAGE ? foliageLodKind(object, d.material) : 0;
         const slotFlags = ((d.slot & 0xffff) | ((lodKind & 0x3) << LOD_KIND_SHIFT)) >>> 0;
 
         const v = records.view, r = at * RECORD_BYTES;
-        v.setFloat32(r + RECORD.sphere, sphere.center.x - origin[0], true);
-        v.setFloat32(r + RECORD.sphere + 4, sphere.center.y - origin[1], true);
-        v.setFloat32(r + RECORD.sphere + 8, sphere.center.z - origin[2], true);
-        v.setFloat32(r + RECORD.sphere + 12, sphere.radius, true);
+        v.setFloat32(r + RECORD.sphere, sx, true);
+        v.setFloat32(r + RECORD.sphere + 4, sy, true);
+        v.setFloat32(r + RECORD.sphere + 8, sz, true);
+        v.setFloat32(r + RECORD.sphere + 12, sphere.radius * maxScale, true);
         v.setUint32(r + RECORD.originIndex, at, true);
         v.setUint32(r + RECORD.firstIndex, (entry?.firstIndex ?? 0) + d.start, true);
         v.setUint32(r + RECORD.indexCount, d.count, true);

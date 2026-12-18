@@ -111,6 +111,113 @@ export function isMassingOwnerCollapsed(ownerWords, chunkWorldX, chunkWorldZ, ow
   return isLeafDrawn(ownerWords, lx, lz);
 }
 
+const ROOF_GUARD_BELOW_M = 2.0;
+const ROOF_GUARD_ABOVE_M = 4.0;
+const ROOF_MAX_RISE_M = 14.0;
+const ROOF_HASH_MULT = 2654435761;
+const _f32Tmp = new Float32Array(1);
+const _u32Tmp = new Uint32Array(_f32Tmp.buffer);
+const f32ToU32 = (v) => { _f32Tmp[0] = v; return _u32Tmp[0]; };
+const u32ToF32 = (v) => { _u32Tmp[0] = v; return _f32Tmp[0]; };
+
+/**
+ * Build the GPU open-addressed active-building table for opaqueRoofVs / opaqueShadowRoofVs (group 1 binding 2 in g1Roof),
+ * and filter resident Pastatai_3D roof leaves to those that actually have >= 1 active building in `activeBuildings`.
+ * Header: [mask (0 = inactive/passthrough), activeCount, 0, 0].
+ * Slot s at 4 + s*4: [featureKey, f32(eaveY), f32(maxAllowedY), f32(minAllowedY)].
+ */
+export function packRoofActiveTable(activeBuildings, residentRoofs = []) {
+  if (!activeBuildings || !activeBuildings.map) {
+    return {activeLeaves: residentRoofs, table: new Uint32Array(8), activeCount: 0};
+  }
+  const bMap = activeBuildings.map;
+  const activeLeaves = [];
+  const matched = new Map(); // featureKey -> [eaveY, maxAllowedY, minAllowedY]
+  for (let i = 0; i < residentRoofs.length; i++) {
+    const leaf = residentRoofs[i];
+    const bldgs = leaf?.buildings;
+    if (!Array.isArray(bldgs) || bldgs.length === 0) {
+      activeLeaves.push(leaf);
+      continue;
+    }
+    let hits = 0;
+    for (let j = 0; j < bldgs.length; j++) {
+      const b = bldgs[j];
+      const fkey = b.featureKey >>> 0;
+      if (!fkey) continue;
+      const rec = bMap.get(fkey);
+      if (!rec) continue;
+      hits++;
+      const baseY = rec[0];
+      const topY = rec[1];
+      const rise = Math.min(Math.max(b.riseM ?? 1.5, 1.5), ROOF_MAX_RISE_M);
+      const maxAllowed = Math.max(baseY, topY) + rise + ROOF_GUARD_ABOVE_M;
+      const minAllowed = baseY - ROOF_GUARD_BELOW_M;
+      const prev = matched.get(fkey);
+      if (!prev) {
+        matched.set(fkey, [baseY, maxAllowed, minAllowed]);
+      } else {
+        if (maxAllowed > prev[1]) prev[1] = maxAllowed;
+        if (minAllowed < prev[2]) prev[2] = minAllowed;
+      }
+    }
+    if (hits > 0) activeLeaves.push(leaf);
+  }
+
+  const count = matched.size;
+  if (count === 0) {
+    // Active buildings table is live, and zero resident roof buildings matched -> mask = 1 (2 empty slots -> reject all).
+    const table = new Uint32Array(4 + 2 * 4);
+    table[0] = 1;
+    table[1] = 0;
+    return {activeLeaves, table, activeCount: 0};
+  }
+  let cap = 16;
+  while (cap < count * 4) cap <<= 1;
+  const mask = cap - 1;
+  const table = new Uint32Array(4 + cap * 4);
+  table[0] = mask >>> 0;
+  table[1] = count >>> 0;
+  for (const [fkey, [eaveY, maxY, minY]] of matched) {
+    const h = Math.imul(fkey, ROOF_HASH_MULT) >>> 0;
+    for (let step = 0; step < 16; step++) {
+      const slot = (h + step) & mask;
+      const base = 4 + slot * 4;
+      if (table[base] === 0 || table[base] === fkey) {
+        table[base] = fkey;
+        table[base + 1] = f32ToU32(eaveY);
+        table[base + 2] = f32ToU32(maxY);
+        table[base + 3] = f32ToU32(minY);
+        break;
+      }
+    }
+  }
+  return {activeLeaves, table, activeCount: count};
+}
+
+/** Exact JS mirror of opaque.wgsl roofVertexAllowed(featureKey, worldY). */
+export function lookupRoofActive(table, featureKey, worldY) {
+  if (!table || table.length < 8) return true;
+  const mask = table[0] >>> 0;
+  if (mask === 0) return true;
+  const key = featureKey >>> 0;
+  if (key === 0) return false;
+  const h = Math.imul(key, ROOF_HASH_MULT) >>> 0;
+  for (let step = 0; step < 16; step++) {
+    const slot = (h + step) & mask;
+    const base = 4 + slot * 4;
+    if (base + 3 >= table.length) return false;
+    const k = table[base] >>> 0;
+    if (k === 0) return false;
+    if (k === key) {
+      const maxY = u32ToF32(table[base + 2]);
+      const minY = u32ToF32(table[base + 3]);
+      return worldY >= minY && worldY <= maxY;
+    }
+  }
+  return false;
+}
+
 /** Pack OpaqueAux uniform (96 B) for shadow cascades and reflection mirror. */
 export function packOpaqueAux(viewProj, param0 = [0, 0, 0, 0], param1 = [0, 0, 0, 0], out = new Float32Array(AUX_BYTES / 4)) {
   out.set(viewProj, 0);
@@ -190,10 +297,10 @@ async function build(ctx) {
   const shadowFormat = targets.shadowCascades?.format ?? DEPTH.format;
   const shadowDepth = {format: shadowFormat, depthWriteEnabled: true, depthCompare: DEPTH.compare, depthBias: 0, depthBiasSlopeScale: -1.0};
 
-  const mainPipe = (label, vs, bufferLayout) => device.createRenderPipeline({
+  const mainPipe = (label, vs, bufferLayout, fs = 'opaqueFs') => device.createRenderPipeline({
     label: `vt:opaque:${label}`, layout: mainLayout,
     vertex: {module, entryPoint: vs, buffers: [bufferLayout]},
-    fragment: {module, entryPoint: 'opaqueFs', targets: mainTargets},
+    fragment: {module, entryPoint: fs, targets: mainTargets},
     primitive: {topology: 'triangle-list', cullMode: 'none'},
     depthStencil: mainDepth,
   });
@@ -212,9 +319,9 @@ async function build(ctx) {
   });
 
   const pipes = {
-    vt36: mainPipe('vt36', 'opaqueVt36Vs', VT36_LAYOUT),
-    vm16: mainPipe('vm16', 'opaqueVm16Vs', VM16_LAYOUT),
-    roof: mainPipe('roof', 'opaqueRoofVs', VT36_LAYOUT),
+    vt36: mainPipe('vt36', 'opaqueVt36Vs', VT36_LAYOUT, 'opaqueFs'),
+    vm16: mainPipe('vm16', 'opaqueVm16Vs', VM16_LAYOUT, 'opaqueFs'),
+    roof: mainPipe('roof', 'opaqueRoofVs', VT36_LAYOUT, 'opaqueFs'),
     reflectVt36: reflectPipe('reflect-vt36', 'opaqueReflectVt36Vs', VT36_LAYOUT),
     reflectVm16: reflectPipe('reflect-vm16', 'opaqueReflectVm16Vs', VM16_LAYOUT),
     shadowVt36: shadowPipe('shadow-vt36', 'opaqueShadowVt36Vs', VT36_LAYOUT),
@@ -286,7 +393,7 @@ async function build(ctx) {
     directPairs = new Uint32Array(directCap);
   }
 
-  // Per-leaf origins buffer for resident Pastatai_3D roofs.
+  // Per-leaf origins buffer and active-building elevation-guard table for resident Pastatai_3D roofs.
   let roofOriginsBuf = null, roofOriginsCap = 0, roofOriginsBytes = 0, roofOriginsData = new Float32Array(0);
   function ensureRoofOrigins(leafCount) {
     if (leafCount <= roofOriginsCap) return;
@@ -298,19 +405,35 @@ async function build(ctx) {
     roofOriginsData = new Float32Array(roofOriginsCap * 8);
   }
 
-  // Bind group caches with version/identity keys.
+  let roofActiveBuf = null, roofActiveBytes = 0;
+  function uploadRoofActiveTable(table) {
+    const need = Math.max(32, table.byteLength);
+    if (!roofActiveBuf || need > roofActiveBytes) {
+      if (roofActiveBuf) { roofActiveBuf.destroy?.(); untrack('drawlists/opaque-roof-active', roofActiveBytes); }
+      roofActiveBytes = Math.max(64, 2 ** Math.ceil(Math.log2(need)));
+      roofActiveBuf = device.createBuffer({label: 'vt:opaque:roof-active', size: roofActiveBytes, usage: BUF.STORAGE | BUF.COPY_DST});
+      track('drawlists/opaque-roof-active', roofActiveBytes);
+      g1Roof = null;
+      g1RoofKey = null;
+    }
+    device.queue.writeBuffer(roofActiveBuf, 0, table);
+  }
+
+  // Bind group and GPURenderBundle caches with version/identity keys.
   const sameKey = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
   let g0 = null, g0Key = null, g0Rev = 0;
   let g1Cull = null, g1CullKey = null, g1CullRev = 0;
   let g1Direct = null, g1DirectKey = null;
-  let g1Roof = null, g1RoofKey = null;
+  let g1Roof = null, g1RoofKey = null, g1RoofRev = 0;
   let g2 = null, g2Key = null, g2Rev = 0;
+  let roofBundle = null, roofBundleKey = '', roofBundleCalls = 0, roofBundleTris = 0;
 
   // Frame 0 (and the first frame after resize) has no valid half-res AO yet (ao pass runs after opaque).
   let aoReadyGen = -1;
   let lastFrame = null;
   let lastDraws = null;
   let residentRoofs = [];
+  let lastRoofsVer = -1, lastActiveBldgVer = -1, roofListRev = 0;
 
   function bindGroup0(frame) {
     materialTable.sync();
@@ -394,10 +517,12 @@ async function build(ctx) {
     const hiddenBuf = pools?.renderAssets?.hiddenFeatures?.buffer ?? fb.storage;
     const ownerBuf = db?.ownerBits ?? fb.storage;
     const originsBuf = roofOriginsBuf ?? fb.storage;
-    const key = [originsBuf, ownerBuf, hiddenBuf];
+    const activeBuf = roofActiveBuf ?? fb.storage;
+    const key = [activeBuf, originsBuf, ownerBuf, hiddenBuf];
     if (g1Roof && sameKey(key, g1RoofKey)) return g1Roof;
     g1RoofKey = key;
-    g1Roof = makeGroup1('vt:opaque:g1:roof', fb.storage, fb.storage, fb.storage, originsBuf, ownerBuf, hiddenBuf);
+    g1RoofRev++;
+    g1Roof = makeGroup1('vt:opaque:g1:roof', fb.storage, fb.storage, activeBuf, originsBuf, ownerBuf, hiddenBuf);
     return g1Roof;
   }
 
@@ -436,11 +561,23 @@ async function build(ctx) {
     return db?.binStart ? (db.binStart[bin + 1] - db.binStart[bin]) : 0;
   }
 
-  function singleBankFor(format) {
+  function singleBankFor(format, db = null, bin = -1) {
     const banks = pools?.geometry?.banks;
     if (!banks) return null;
     if (banks[format]?.length === 1 && banks.index?.length === 1) {
       return {vBank: banks[format][0], iBank: banks.index[0]};
+    }
+    // Multi-bank fallback: if every record in this bin actually shares one (vertexBuffer, indexBuffer), still use indirect!
+    if (db?.draws && db.binStart && bin >= 0) {
+      const start = db.binStart[bin], end = db.binStart[bin + 1];
+      let vBuf = null, iBuf = null, vId = 0, iId = 0;
+      for (let i = start; i < end; i++) {
+        const e = db.draws[i]?.entry;
+        if (!e?.vertexBuffer || !e?.indexBuffer) continue;
+        if (!vBuf) { vBuf = e.vertexBuffer; iBuf = e.indexBuffer; vId = e.vertexBank ?? 0; iId = e.indexBank ?? 0; }
+        else if (e.vertexBuffer !== vBuf || e.indexBuffer !== iBuf) return null;
+      }
+      if (vBuf && iBuf) return {vBank: {id: vId, buffer: vBuf}, iBank: {id: iId, buffer: iBuf}};
     }
     return null;
   }
@@ -449,16 +586,28 @@ async function build(ctx) {
     if (!vis || !vis.firstInstance || vis.recordCount !== db.recordCount) return false;
     const hasVt = binCount(db, BIN.VT36_OPAQUE) > 0;
     const hasVm = binCount(db, BIN.VM16_MASSING) > 0;
-    if (hasVt && !singleBankFor('VT36')) return false;
-    if (hasVm && !singleBankFor('VM16')) return false;
+    if (hasVt && !singleBankFor('VT36', db, BIN.VT36_OPAQUE)) return false;
+    if (hasVm && !singleBankFor('VM16', db, BIN.VM16_MASSING)) return false;
     return true;
   }
 
-  function drawIndirectBin(rp, region, bin, vis, grp0, grp1, grp2, keyTag) {
+  function syncDirectPairs(db) {
+    if (!db || !(db.recordCount > 0) || !db.recordsCpu || db.generation === directGen) return;
+    const res = packDirectPairs(db.recordCount, db.recordsCpu, directPairs, db.binStart);
+    ensureDirectVisible(res.pairCount);
+    if (res.pairs !== directPairs) directPairs.set(res.pairs.subarray(0, res.pairCount * 2));
+    directOffsets = res.offsets;
+    if (res.pairCount > 0) device.queue.writeBuffer(directBuf, 0, directPairs, 0, res.pairCount * 2);
+    directGen = db.generation;
+    g1Direct = null;
+    g1DirectKey = null;
+  }
+
+  function drawIndirectBin(rp, region, bin, vis, db, grp0, grp1, grp2, keyTag) {
     const slots = binSlots(region, bin, vis.recordCount, vis.binStart);
     if (!slots.count) return 0;
     const fmt = bin === BIN.VM16_MASSING ? 'VM16' : 'VT36';
-    const bank = singleBankFor(fmt);
+    const bank = singleBankFor(fmt, db, bin);
     if (!bank) return 0;
     const pipe = bin === BIN.VM16_MASSING ? pipes.vm16 : pipes.vt36;
     if (typeof device.createRenderBundleEncoder === 'function' && typeof vis.bundle === 'function') {
@@ -518,15 +667,85 @@ async function build(ctx) {
     }
   }
 
-  function drawResidentRoofs(rp, db, grp0, grp2, stats) {
+  const roofPlanesBuf = new Float32Array(24);
+  const roofVisIdx = [];
+  const roofRelTmp = [0, 0, 0];
+
+  function drawResidentRoofs(rp, db, grp0, grp2, stats, camera = null) {
     if (!residentRoofs.length) return;
+    // Frustum-cull resident Pastatai_3D roof leaves (skip 60-75% behind-camera roof geometry on GPU).
+    roofVisIdx.length = 0;
+    const useCull = Boolean(camera?.viewProjNoJitter && camera?.position);
+    let visKey = 'all';
+    if (useCull) {
+      frustumPlanes(camera.viewProjNoJitter, roofPlanesBuf);
+      const pos = camera.position;
+      const px = pos[0], py = pos[1], pz = pos[2];
+      visKey = '';
+      for (let i = 0; i < residentRoofs.length; i++) {
+        const leaf = residentRoofs[i];
+        if (!leaf.indexCount || !leaf.vertexBuffer || !leaf.indexBuffer) continue;
+        roofRelTmp[0] = leaf.origin[0] - px;
+        roofRelTmp[1] = leaf.origin[1] - py;
+        roofRelTmp[2] = leaf.origin[2] - pz;
+        if (!sphereInFrustum(roofPlanesBuf, roofRelTmp, (leaf.radius || 360) + 32)) continue;
+        roofVisIdx.push(i);
+        visKey += (visKey ? ',' : '') + i;
+      }
+      if (!roofVisIdx.length) return;
+    } else {
+      for (let i = 0; i < residentRoofs.length; i++) {
+        const leaf = residentRoofs[i];
+        if (leaf.indexCount && leaf.vertexBuffer && leaf.indexBuffer) roofVisIdx.push(i);
+      }
+      if (!roofVisIdx.length) return;
+    }
+
+    const grp1 = bindGroup1Roof(db);
+    if (typeof device.createRenderBundleEncoder === 'function' && typeof rp.executeBundles === 'function') {
+      const bKey = `${roofListRev}:${visKey}:${g0Rev}:${g1RoofRev}:${g2Rev}`;
+      if (!roofBundle || roofBundleKey !== bKey) {
+        const enc = device.createRenderBundleEncoder({
+          label: 'vt:opaque:roof-bundle',
+          colorFormats: OPAQUE_FORMATS,
+          depthStencilFormat: DEPTH.format,
+        });
+        if (typeof enc.drawIndexed === 'function') {
+          enc.setPipeline(pipes.roof);
+          enc.setBindGroup(0, grp0);
+          enc.setBindGroup(1, grp1);
+          enc.setBindGroup(2, grp2);
+          let calls = 0, tris = 0;
+          for (let k = 0; k < roofVisIdx.length; k++) {
+            const i = roofVisIdx[k];
+            const leaf = residentRoofs[i];
+            enc.setVertexBuffer(0, leaf.vertexBuffer);
+            enc.setIndexBuffer(leaf.indexBuffer, INDEX_FORMAT);
+            enc.drawIndexed(leaf.indexCount, 1, 0, 0, i);
+            calls++;
+            tris += Math.floor(leaf.indexCount / 3);
+          }
+          roofBundle = enc.finish({label: 'vt:opaque:roof-bundle'});
+          roofBundleKey = bKey;
+          roofBundleCalls = calls;
+          roofBundleTris = tris;
+        } else {
+          roofBundle = null;
+        }
+      }
+      if (roofBundle) {
+        rp.executeBundles([roofBundle]);
+        if (stats) { stats.calls += roofBundleCalls; stats.triangles += roofBundleTris; }
+        return;
+      }
+    }
     rp.setPipeline(pipes.roof);
     rp.setBindGroup(0, grp0);
-    rp.setBindGroup(1, bindGroup1Roof(db));
+    rp.setBindGroup(1, grp1);
     rp.setBindGroup(2, grp2);
-    for (let i = 0; i < residentRoofs.length; i++) {
+    for (let k = 0; k < roofVisIdx.length; k++) {
+      const i = roofVisIdx[k];
       const leaf = residentRoofs[i];
-      if (!leaf.indexCount || !leaf.vertexBuffer || !leaf.indexBuffer) continue;
       rp.setVertexBuffer(0, leaf.vertexBuffer);
       rp.setIndexBuffer(leaf.indexBuffer, INDEX_FORMAT);
       rp.drawIndexed(leaf.indexCount, 1, 0, 0, i);
@@ -597,33 +816,44 @@ async function build(ctx) {
       const db = frame.scene?.drawBuffers ?? scene.drawBuffers ?? null;
       lastDraws = db;
 
-      // Keep directVisibleIds synchronized for shadow casters, river reflections, and direct fallback.
-      if (db && db.recordCount > 0 && db.recordsCpu && db.generation !== directGen) {
-        const res = packDirectPairs(db.recordCount, db.recordsCpu, directPairs, db.binStart);
-        ensureDirectVisible(res.pairCount);
-        if (res.pairs !== directPairs) directPairs.set(res.pairs.subarray(0, res.pairCount * 2));
-        directOffsets = res.offsets;
-        if (res.pairCount > 0) device.queue.writeBuffer(directBuf, 0, directPairs, 0, res.pairCount * 2);
-        directGen = db.generation;
-        g1Direct = null;
+      // Refresh resident Pastatai_3D roof leaves + active-building elevation table ONLY when roofs or buildings change!
+      const roofsApi = pools?.renderAssets?.roofs ?? null;
+      const rVer = roofsApi?.version ?? -1;
+      const activeBldgs = frame.scene?.activeBuildings ?? scene.activeBuildings ?? null;
+      const abVer = activeBldgs?.version ?? -1;
+      if (roofsApi && (rVer !== lastRoofsVer || abVer !== lastActiveBldgVer || (rVer === -1 && residentRoofs.length === 0))) {
+        lastRoofsVer = rVer;
+        lastActiveBldgVer = abVer;
+        const rawRoofs = roofsApi.getResidentLeaves?.() ?? [];
+        if (activeBldgs && rawRoofs.length) {
+          const packed = packRoofActiveTable(activeBldgs, rawRoofs);
+          residentRoofs = packed.activeLeaves;
+          uploadRoofActiveTable(packed.table);
+        } else {
+          residentRoofs = rawRoofs;
+        }
+        roofListRev++;
+        roofBundle = null;
+      } else if (!roofsApi) {
+        if (residentRoofs.length) { residentRoofs = []; roofListRev++; roofBundle = null; }
       }
 
-      // Prepare resident Pastatai_3D roof leaf origins (camera-relative current & previous in float64 -> float32).
-      residentRoofs = pools?.renderAssets?.roofs?.getResidentLeaves?.() ?? [];
       if (residentRoofs.length && frame.camera) {
         ensureRoofOrigins(residentRoofs.length);
         const pos = frame.camera.position;
         const prev = frame.camera.prevPosition ?? pos;
+        const px = pos[0], py = pos[1], pz = pos[2];
+        const ppx = prev[0], ppy = prev[1], ppz = prev[2];
         for (let i = 0; i < residentRoofs.length; i++) {
           const o = residentRoofs[i].origin;
           const b = i * 8;
-          roofOriginsData[b] = o[0] - pos[0];
-          roofOriginsData[b + 1] = o[1] - pos[1];
-          roofOriginsData[b + 2] = o[2] - pos[2];
+          roofOriginsData[b] = o[0] - px;
+          roofOriginsData[b + 1] = o[1] - py;
+          roofOriginsData[b + 2] = o[2] - pz;
           roofOriginsData[b + 3] = 0;
-          roofOriginsData[b + 4] = o[0] - prev[0];
-          roofOriginsData[b + 5] = o[1] - prev[1];
-          roofOriginsData[b + 6] = o[2] - prev[2];
+          roofOriginsData[b + 4] = o[0] - ppx;
+          roofOriginsData[b + 5] = o[1] - ppy;
+          roofOriginsData[b + 6] = o[2] - ppz;
           roofOriginsData[b + 7] = 0;
         }
         device.queue.writeBuffer(roofOriginsBuf, 0, roofOriginsData, 0, residentRoofs.length * 8);
@@ -647,19 +877,22 @@ async function build(ctx) {
         depthStencilAttachment: frame.attach('depth'),
       });
 
-      if (hasOpaque) {
-        if (frameUseIndirect) {
-          const grp1 = bindGroup1Cull(db, vis);
-          frameBundleKey = `${g0Rev}:${g1CullRev}:${g2Rev}`;
-          const c0 = drawIndirectBin(rp, 'early', BIN.VT36_OPAQUE, vis, grp0, grp1, grp2, frameBundleKey);
-          const c1 = drawIndirectBin(rp, 'early', BIN.VM16_MASSING, vis, grp0, grp1, grp2, frameBundleKey);
-          frame.stats.calls += c0 + c1;
-        } else {
+      // Front-to-back order: near detail VT36 + Pastatai_3D roofs first, then distant VM16 massing
+      // (whose Early-Z-clean opaqueVm16Fs skips all pixels already occluded by foreground detail!).
+      if (hasOpaque && frameUseIndirect) {
+        const grp1 = bindGroup1Cull(db, vis);
+        frameBundleKey = `${g0Rev}:${g1CullRev}:${g2Rev}`;
+        const c0 = drawIndirectBin(rp, 'early', BIN.VT36_OPAQUE, vis, db, grp0, grp1, grp2, frameBundleKey);
+        drawResidentRoofs(rp, db, grp0, grp2, frame.stats, frame.camera);
+        const c1 = drawIndirectBin(rp, 'early', BIN.VM16_MASSING, vis, db, grp0, grp1, grp2, frameBundleKey);
+        frame.stats.calls += c0 + c1;
+      } else {
+        if (hasOpaque) {
+          syncDirectPairs(db);
           drawDirectBins(rp, db, grp0, bindGroup1Direct(db), grp2, frame.stats);
         }
+        drawResidentRoofs(rp, db, grp0, grp2, frame.stats, frame.camera);
       }
-
-      drawResidentRoofs(rp, db, grp0, grp2, frame.stats);
       rp.end();
 
       // The AO pass runs later in this same frame, so starting next frame targets.get('ao') holds valid GTAO.
@@ -682,8 +915,8 @@ async function build(ctx) {
         colorAttachments: [frame.attach('hdr'), frame.attach('motion'), frame.attach('normal')],
         depthStencilAttachment: frame.attach('depth'),
       });
-      drawIndirectBin(rp, 'late', BIN.VT36_OPAQUE, vis, grp0, grp1, grp2, key);
-      drawIndirectBin(rp, 'late', BIN.VM16_MASSING, vis, grp0, grp1, grp2, key);
+      drawIndirectBin(rp, 'late', BIN.VT36_OPAQUE, vis, db, grp0, grp1, grp2, key);
+      drawIndirectBin(rp, 'late', BIN.VM16_MASSING, vis, db, grp0, grp1, grp2, key);
       rp.end();
     },
 
@@ -694,11 +927,12 @@ async function build(ctx) {
       if (!cam || !viewProj || cascade < 0 || cascade >= 3) return;
       const sun = info.sunDir ?? [0, 1, 0];
       const inset = (info.texel ?? 0) * SHADOW.normalInsetTexels;
-      packOpaqueAux(viewProj, [sun[0], sun[1], sun[2], inset], [SHADOW.casterPushMetres, cam.position[0], cam.position[2], 0], auxData);
+      packOpaqueAux(viewProj, [sun[0], sun[1], sun[2], inset], [SHADOW.casterPushMetres, cam.position[0], cam.position[2], cam.position[1]], auxData);
       device.queue.writeBuffer(auxBuf, cascade * AUX_STRIDE, auxData);
       frustumPlanes(viewProj, planesBuf);
 
       if (db && db.recordCount > 0) {
+        syncDirectPairs(db);
         drawCulledView(rp, db, planesBuf, {
           vtPipe: pipes.shadowVt36, vmPipe: pipes.shadowVm16,
           g0Group: emptyGroup, g2Group: emptyGroup, g3Group: auxGroups[cascade],
@@ -734,6 +968,7 @@ async function build(ctx) {
       const frame = lastFrame;
       const cam = frame?.camera;
       if (!db || !db.recordCount || !cam || !frame?.uniforms || !info?.viewProj) return;
+      syncDirectPairs(db);
       packOpaqueAux(info.viewProj, [info.planeY ?? 0, cam.position[1], 0, 0], [cam.position[0], cam.position[2], 0, 0], auxData);
       device.queue.writeBuffer(auxBuf, 3 * AUX_STRIDE, auxData);
       frustumPlanes(info.viewProj, planesBuf);
@@ -751,8 +986,9 @@ async function build(ctx) {
       untrack('drawlists/opaque-aux', AUX_STRIDE * AUX_SLOTS);
       if (directBuf) { directBuf.destroy?.(); untrack('drawlists/opaque-visible', directBytes); directBuf = null; }
       if (roofOriginsBuf) { roofOriginsBuf.destroy?.(); untrack('drawlists/opaque-roof-origins', roofOriginsBytes); roofOriginsBuf = null; }
+      if (roofActiveBuf) { roofActiveBuf.destroy?.(); untrack('drawlists/opaque-roof-active', roofActiveBytes); roofActiveBuf = null; }
       for (const r of Object.values(fb)) r.destroy?.();
-      g0 = g1Cull = g1Direct = g1Roof = g2 = null;
+      g0 = g1Cull = g1Direct = g1Roof = g2 = roofBundle = null;
     },
   };
 }

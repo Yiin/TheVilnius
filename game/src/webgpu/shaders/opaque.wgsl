@@ -94,6 +94,35 @@ fn worldInDrawnLeaf(worldXZ : vec2f) -> bool {
   return massDrawn(leafCell);
 }
 
+// --- Active-building roof guard (group 1 binding 2 in g1Roof, VERTEX stage only) ---
+// Header in visibleIds[0..3]: [u32 tableMask (0 = inactive/passthrough), u32 activeCount, 0, 0].
+// Slot s at 4 + s*4: [u32 featureKey (0 = empty), f32 eaveY, f32 maxAllowedY, f32 minAllowedY].
+
+// Returns vec3f(found (0 or 1), minAllowedY, maxAllowedY).
+// `found` depends ONLY on v.featureKey (uniform across all 3 vertices of a triangle -> safe for VS collapse).
+// Elevation range check (`minY..maxY`) is evaluated per-vertex and discarded in FS via clipMask (never stretches tris!).
+fn roofFeatureLookup(featureKey : u32) -> vec3f {
+  let len = arrayLength(&visibleIds);
+  if (len < 8u) { return vec3f(1.0, -1e9, 1e9); }
+  let mask = visibleIds[0];
+  if (mask == 0u) { return vec3f(1.0, -1e9, 1e9); }
+  if (featureKey == 0u) { return vec3f(0.0, 0.0, 0.0); }
+  let h = featureKey * 2654435761u;
+  for (var step = 0u; step < 16u; step++) {
+    let slot = (h + step) & mask;
+    let base = 4u + slot * 4u;
+    if (base + 3u >= len) { return vec3f(0.0, 0.0, 0.0); }
+    let k = visibleIds[base];
+    if (k == 0u) { return vec3f(0.0, 0.0, 0.0); }
+    if (k == featureKey) {
+      let maxY = bitcast<f32>(visibleIds[base + 2u]);
+      let minY = bitcast<f32>(visibleIds[base + 3u]);
+      return vec3f(1.0, minY, maxY);
+    }
+  }
+  return vec3f(0.0, 0.0, 0.0);
+}
+
 // --- Hidden-feature bitset (group 1 binding 5, FRAGMENT stage only, engine/render-assets.js) ---
 
 fn featureHidden(featureKey : u32) -> bool {
@@ -258,7 +287,6 @@ fn opaqueVm16Vs(v : VM16In, @builtin(instance_index) ii : u32) -> OpaqueOut {
   var clipMask = 0.0;
   if (isGroundOrCanopy) {
     clipMask = select(0.0, 1.0, worldInDrawnLeaf(camXZ + posCam.xz));
-    collapsed = clipMask > 0.5;
   } else {
     collapsed = massOwnerCollapsed(camXZ + chunkOriginCam.xz, v.colorOwner.a);
     if ((u32(round(v.colorOwner.a * 255.0)) & VM_OWNER_PROFILE) != 0u) {
@@ -287,18 +315,23 @@ fn opaqueVm16Vs(v : VM16In, @builtin(instance_index) ii : u32) -> OpaqueOut {
 fn opaqueRoofVs(v : VT36In, @builtin(instance_index) ii : u32) -> OpaqueOut {
   let posCam = v.position + originCurrent(ii);
   let prevCam = v.position + originPrevious(ii);
-  let camXZ = frame.cameraWorldHi.xz + frame.cameraWorldLo.xz;
-  // Only render Pastatai_3D roofs over drawn detail leaves (outside detail leaves VM16 massing draws its own roofs).
-  let outsideDetail = ownerActive() && !worldInDrawnLeaf(camXZ + posCam.xz);
+  let camW = frame.cameraWorldHi.xyz + frame.cameraWorldLo.xyz;
+  // Collapse in VS ONLY on triangle-uniform building residency (!found); per-vertex elevation & leaf-edge
+  // checks go through clipMask -> FS discard so no triangle ever stretches to clip origin!
+  let info = roofFeatureLookup(v.featureKey);
+  let isActive = info.x > 0.5;
+  let worldY = camW.y + posCam.y;
+  let outElev = worldY < info.y || worldY > info.z;
+  let outsideDetail = ownerActive() && !worldInDrawnLeaf(camW.xz + posCam.xz);
   var o : OpaqueOut;
-  o.clip = select(frame.viewProj * vec4f(posCam, 1.0), vec4f(0.0, 0.0, 2.0, 1.0), outsideDetail);
+  o.clip = select(vec4f(0.0, 0.0, 2.0, 1.0), frame.viewProj * vec4f(posCam, 1.0), isActive);
   o.posCam = posCam;
   o.nrm = octDecodeZ(v.normalOct);
   o.uv = v.uv;
   o.tintAo = v.tintAo;
   o.currNj = frame.viewProjNoJitter * vec4f(posCam, 1.0);
   o.prevNj = frame.prevViewProj * vec4f(prevCam, 1.0);
-  o.clipMask = 0.0;
+  o.clipMask = select(0.0, 1.0, outElev || outsideDetail);
   o.slot = v.slotFlags.x;
   o.flags = v.slotFlags.y | OP_FLAG_SWAPPED_ROOF;
   o.featureKey = v.featureKey;
@@ -359,7 +392,8 @@ fn opaqueFs(in : OpaqueOut, @builtin(front_facing) facing : bool) -> OpaqueTarge
   var surf = surfaceAt(si);
   let gi = groundInput(in.posCam, surf.geomNormal, surf.albedo, surf.roughness, 0.0);
 
-  if (in.clipMask > 0.99) {
+  let clipThresh = select(0.99, 0.05, (in.flags & OP_FLAG_SWAPPED_ROOF) != 0u);
+  if (in.clipMask > clipThresh) {
     discard;
   }
   // Hide classic roof triangles whose building has a resident Pastatai_3D enhanced roof (P4-08 handoff).
@@ -465,7 +499,6 @@ fn opaqueReflectVm16Vs(v : VM16In, @builtin(instance_index) ii : u32) -> Reflect
   var clipMask = 0.0;
   if (isGroundOrCanopy) {
     clipMask = select(0.0, 1.0, worldInDrawnLeaf(camXZ + posCam.xz));
-    collapsed = clipMask > 0.5;
   } else {
     collapsed = massOwnerCollapsed(camXZ + chunkOriginCam.xz, v.colorOwner.a);
   }
@@ -570,10 +603,11 @@ fn opaqueShadowVm16Vs(v : VM16In, @builtin(instance_index) ii : u32) -> @builtin
 
 @vertex
 fn opaqueShadowRoofVs(v : VT36In, @builtin(instance_index) ii : u32) -> @builtin(position) vec4f {
-  let posCam = v.position + originCurrent(ii);
-  if (ownerActive() && !worldInDrawnLeaf(opaqueAux.param1.yz + posCam.xz)) {
+  let info = roofFeatureLookup(v.featureKey);
+  if (info.x < 0.5) {
     return vec4f(0.0, 0.0, 2.0, 1.0);
   }
+  let posCam = v.position + originCurrent(ii);
   let n = octDecodeZ(v.normalOct);
   let slope = 1.0 - abs(dot(n, opaqueAux.param0.xyz));
   let p = posCam - n * (opaqueAux.param0.w * slope) - opaqueAux.param0.xyz * opaqueAux.param1.x;

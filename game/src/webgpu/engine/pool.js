@@ -92,6 +92,7 @@ export function createRangeAllocator(capacity) {
 export function createGeometryPool({
   device,
   bankBytes = Math.min(device.limits?.maxBufferSize ?? BANK_MAX_BYTES, BANK_MAX_BYTES),
+  bankBytesByKind = null,
   vram = {track, untrack},
   now = () => performance.now(),
   uploadBytes = UPLOAD_BYTES_PER_FRAME,
@@ -108,8 +109,14 @@ export function createGeometryPool({
   const staging = new Uint8Array(MAX_CHUNK * Math.max(...Object.values(UNIT_BYTES)));
   const msPerElement = {bounds: 2e-4, normals: 5e-4, vertices: 1e-3, indices: 1e-4};  // EMA, refined while running
   let lastFrame = {bytes: 0, ms: 0, steps: 0, completed: 0};
+  const maxBufSize = device.limits?.maxBufferSize ?? BANK_MAX_BYTES;
 
-  function unitsPerBank(kind) { return Math.floor(bankBytes / UNIT_BYTES[kind]); }
+  function bankBytesFor(kind) {
+    const custom = bankBytesByKind?.[kind];
+    return custom > 0 ? Math.min(maxBufSize, custom) : bankBytes;
+  }
+
+  function unitsPerBank(kind) { return Math.floor(bankBytesFor(kind) / UNIT_BYTES[kind]); }
 
   function addBank(kind) {
     const units = unitsPerBank(kind);
@@ -133,7 +140,7 @@ export function createGeometryPool({
   }
 
   function begin(e) {
-    e.job = createPacker(e.geometry, e.options);
+    e.job = createPacker(e.options?.sourceGeometry ?? e.geometry, e.options);
     e.vertexRange = allocate(e.job.format, e.job.vertexCount);
     e.indexRange = allocate(INDEX, e.job.indexCount);
     Object.assign(e, {
@@ -148,6 +155,7 @@ export function createGeometryPool({
   function finish(e) {
     e.state = 'resident';
     e.job = null;
+    if (e.options?.sourceGeometry) e.options.sourceGeometry = null;
     resident++;
     onResident?.(e);
   }
@@ -174,14 +182,15 @@ export function createGeometryPool({
     request(geometry, options = {}) {
       const known = entries.get(geometry);
       if (known) return known;
-      const vertexCount = geometry.attributes.position.count;
-      const indexCount = geometry.index ? geometry.index.count : vertexCount;
-      const kind = options.format ?? chooseFormat(geometry);
+      const src = options.sourceGeometry ?? geometry;
+      const vertexCount = src.attributes.position.count;
+      const indexCount = src.index ? src.index.count : vertexCount;
+      const kind = options.format ?? chooseFormat(src);
       if (vertexCount > unitsPerBank(kind) || indexCount > unitsPerBank(INDEX)) {
-        throw new RangeError(`geometry with ${vertexCount} vertices / ${indexCount} indices exceeds one ${bankBytes}-byte bank`);
+        throw new RangeError(`geometry with ${vertexCount} vertices / ${indexCount} indices exceeds one ${bankBytesFor(kind)}-byte bank`);
       }
       const e = {
-        geometry, options, state: 'queued', job: null, center: centreOf(geometry, options), distance: Infinity,
+        geometry, options, state: 'queued', job: null, center: centreOf(src, options), distance: Infinity,
         vertexCount, indexCount, bytes: vertexCount * UNIT_BYTES[kind] + indexCount * 4,
       };
       e.onDispose = () => pool.release(geometry);
@@ -205,6 +214,7 @@ export function createGeometryPool({
       if (e.vertexRange) retiring.push(e.vertexRange, e.indexRange);
       e.state = e.vertexRange ? 'retiring' : 'released';
       e.job = null;
+      if (e.options?.sourceGeometry) e.options.sourceGeometry = null;
       if (wasResident) { resident--; onRelease?.(e); }
     },
 
@@ -221,25 +231,34 @@ export function createGeometryPool({
     },
 
     /** Upload work for one frame, nearest to `camera` (float64 world xyz) first. */
-    update({camera} = {}) {
+    update({camera, uploadMs: frameMs = uploadMs, uploadBytes: frameBytes = uploadBytes} = {}) {
+      if (!queue.length) {
+        lastFrame = {bytes: 0, ms: 0, steps: 0, completed: 0};
+        return lastFrame;
+      }
       const start = now();
       let bytes = 0, steps = 0, completed = 0;
-      if (camera) {
-        for (const e of queue) e.distance = Math.hypot(e.center[0] - camera[0], e.center[1] - camera[1], e.center[2] - camera[2]);
+      if (camera && queue.length > 1) {
+        const cx = camera[0], cy = camera[1], cz = camera[2];
+        for (let i = 0; i < queue.length; i++) {
+          const e = queue[i];
+          const dx = e.center[0] - cx, dy = e.center[1] - cy, dz = e.center[2] - cz;
+          e.distance = dx * dx + dy * dy + dz * dz;
+        }
         queue.sort((a, b) => a.distance - b.distance);
       }
       while (queue.length) {
         const elapsed = now() - start;
-        if (elapsed >= uploadMs || bytes >= uploadBytes) break;
+        if (elapsed >= frameMs || bytes >= frameBytes) break;
         const e = queue[0];
         if (!e.job) begin(e);
         const job = e.job;
         const step = job.phase;
         if (step === 'done') { queue.shift(); finish(e); completed++; continue; }
         const unit = step === 'vertices' ? job.stride : step === 'indices' ? 4 : 0;
-        let budget = Math.floor((uploadMs - elapsed) / msPerElement[step]);
+        let budget = Math.floor((frameMs - elapsed) / msPerElement[step]);
         budget = Math.max(MIN_CHUNK, Math.min(MAX_CHUNK, budget));
-        if (unit) budget = Math.min(budget, Math.floor((uploadBytes - bytes) / unit));
+        if (unit) budget = Math.min(budget, Math.floor((frameBytes - bytes) / unit));
         if (budget <= 0) break;
         const t0 = now();
         const r = job.step(budget, staging);

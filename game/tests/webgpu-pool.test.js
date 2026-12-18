@@ -368,3 +368,46 @@ test('banks report to the VRAM tracker and destroy returns the bytes', () => {
   assert.equal(vram.snapshot().total, 0);
   assert.ok(device.created.every((b) => b.destroyed));
 });
+
+test('bankBytesByKind sizes VT36 independently and sourceGeometry uploads incrementally after stub release', () => {
+  const device = mockDevice({maxBufferSize: 1024 * 1024 * 1024});
+  const pool = createGeometryPool({
+    device,
+    bankBytesByKind: {VT36: 512 * 1024 * 1024},
+    uploadMs: Infinity,
+    uploadBytes: 36 * 20,
+  });
+  assert.equal(pool.bankBytes, BANK_MAX_BYTES, 'default bankBytes stays BANK_MAX_BYTES');
+  const g = box(60);
+  const origPos = g.attributes.position.array;
+  const origNrm = g.attributes.normal.array;
+  const origUv = g.attributes.uv.array;
+  const origIdx = g.index.array;
+  const ref = convertGeometry(g);
+  const snapshot = {
+    attributes: {
+      position: {array: origPos, count: 60, itemSize: 3, normalized: false},
+      normal: {array: origNrm, count: 60, itemSize: 3, normalized: false},
+      uv: {array: origUv, count: 60, itemSize: 2, normalized: false},
+    },
+    index: {array: origIdx, count: origIdx.length, itemSize: 1, normalized: false},
+    groups: [],
+    boundingSphere: g.boundingSphere.clone(),
+  };
+  // Simulate Tyaicoon releaseArray() replacing attr.array with a 1-element stub immediately after snapshot.
+  g.attributes.position.array = new Float32Array(3);
+  g.attributes.normal.array = new Float32Array(3);
+  g.index.array = new Uint32Array(1);
+
+  const opts = {sourceGeometry: snapshot};
+  pool.request(g, opts);
+  let frames = 0;
+  while (pool.stats().queued) { pool.update(); frames++; }
+  assert.ok(frames >= 2, 'large upload spans multiple budgeted frames');
+  const e = pool.get(g);
+  assert.equal(e.state, 'resident');
+  assert.equal(opts.sourceGeometry, null, 'sourceGeometry cleared after upload so CPU arrays are GC-eligible');
+  const vb = e.vertexBuffer.data.subarray(e.baseVertex * 36, (e.baseVertex + ref.vertexCount) * 36);
+  assert.ok(Buffer.from(vb).equals(Buffer.from(ref.vertices)), 'byte-exact VT36 vertices uploaded from snapshot');
+  pool.destroy();
+});

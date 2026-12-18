@@ -16,12 +16,12 @@ import {octDecode, octEncode} from '../src/webgpu/engine/convert.js';
 import {createShaderLib, stripComments} from '../src/webgpu/engine/shader-lib.js';
 import {createTargets} from '../src/webgpu/engine/targets.js';
 import {createVramTracker} from '../src/webgpu/engine/device.js';
-import {createEngine, crc32, featureKeysFor, timeAndSeasonFrom} from '../src/webgpu/engine/engine.js';
+import {createEngine, crc32, decodeBaseHeights, featureKeysFor, sceneFrameCenter, timeAndSeasonFrom} from '../src/webgpu/engine/engine.js';
 import {createPresenter} from '../src/webgpu/bridge/facade.js';
 import {LOD_KIND, LOD_KIND_SHIFT} from '../src/webgpu/passes/foliage.js';
 import {
-  createPass, isLeafDrawn, isMassingOwnerCollapsed, octDecodeZ, octEncodeZ,
-  packDirectPairs, packOpaqueAux, packOwnerBits,
+  createPass, isLeafDrawn, isMassingOwnerCollapsed, lookupRoofActive, octDecodeZ, octEncodeZ,
+  packDirectPairs, packOpaqueAux, packOwnerBits, packRoofActiveTable,
 } from '../src/webgpu/passes/opaque.js';
 
 const SHADERS = new URL('../src/webgpu/shaders/', import.meta.url);
@@ -492,4 +492,170 @@ test('createEngine syncs VT36 detail + VM16 massing, drains onUploadCallback bef
 
   renderer.dispose();
   assert.ok(device.textures.every((tex) => tex.destroyed), 'every texture destroyed on dispose');
+});
+
+// --- 7. P5-03: Floating-roof active-building guard, cached roof RenderBundle, terrain heightfield & crowns suppression ---
+
+test('packRoofActiveTable & lookupRoofActive filter unloaded leaves and reject floating/sunk roof vertices', () => {
+  const kNear = crc32('bldg-near');
+  const kFar = crc32('bldg-far');
+  const activeBuildings = {
+    version: 1,
+    count: 1,
+    map: new Map([[kNear, [6.0, 14.0, 1]]]), // wallBaseY = 6 m, wallTopY = 14 m
+  };
+  const leafNear = {leaf: 1, origin: [0, 12, 0], radius: 50, indexCount: 12, buildings: [{featureKey: kNear, riseM: 4.0}]};
+  const leafFar = {leaf: 2, origin: [1500, 30, 0], radius: 50, indexCount: 12, buildings: [{featureKey: kFar, riseM: 3.0}]};
+
+  const {activeLeaves, table, activeCount} = packRoofActiveTable(activeBuildings, [leafNear, leafFar]);
+  assert.equal(activeCount, 1);
+  assert.deepEqual(activeLeaves.map((l) => l.leaf), [1], 'unloaded distant roof leaf filtered out');
+  assert.equal(lookupRoofActive(table, kNear, 9.0), true, 'lower gable eave within wall envelope passes (no hollow courtyard)');
+  assert.equal(lookupRoofActive(table, kNear, 12.5), true, 'roof seated on eave passes');
+  assert.equal(lookupRoofActive(table, kNear, 17.5), true, 'gable ridge within wallTop + rise passes');
+  assert.equal(lookupRoofActive(table, kNear, 24.0), false, 'floating +10 m slab above roof rejected');
+  assert.equal(lookupRoofActive(table, kNear, 42.0), false, 'floating +30 m roof rejected');
+  assert.equal(lookupRoofActive(table, kNear, 2.0), false, 'deeply sunk below foundation rejected');
+  assert.equal(lookupRoofActive(table, kFar, 12.0), false, 'building not in active detail draws rejected');
+  assert.equal(lookupRoofActive(table, 0, 12.0), false, 'zero featureKey rejected when guard active');
+  // Passthrough when table mask === 0 (unit test / no activeBuildings).
+  assert.equal(lookupRoofActive(new Uint32Array(8), kFar, 999), true);
+});
+
+test('decodeBaseHeights & sceneFrameCenter match Tyaicoon base terrain decoding', () => {
+  // 3x2 row-major delta-encoded decimetres: row 0 -> [100, 110, 105] = [10.0, 11.0, 10.5], row 1 -> [-50, -30, 0] = [-5.0, -3.0, 0.0]
+  const h = decodeBaseHeights({columns: 3, rows: 2, heights: [100, 10, -5, -50, 20, 30]});
+  assert.deepEqual([...h].map((v) => Math.round(v * 10) / 10), [10, 11, 10.5, -5, -3, 0]);
+  const [cx, cz] = sceneFrameCenter({bbox: [25.02, 54.56, 25.49, 54.84], origin: [25.255, 54.7]});
+  assert.ok(Math.abs(cx) < 1e-6 && Math.abs(cz) < 1e-6, 'symmetric Vilnius bbox centres at [0, 0]');
+});
+
+test('opaque caches GPURenderBundle for resident roofs and rebuilds only on roofs/activeBuildings version change', async () => {
+  const device = mockDevice();
+  // Add drawIndexed to bundle encoder mock (matching real WebGPU GPURenderBundleEncoder).
+  const origEnc = device.createRenderBundleEncoder;
+  let bundlesRecorded = 0;
+  device.createRenderBundleEncoder = (desc) => {
+    const e = origEnc(desc);
+    const baseFinish = e.finish;
+    e.drawIndexed = (...a) => { e._di = (e._di ?? 0) + 1; };
+    e.finish = (f) => { bundlesRecorded++; return baseFinish(f); };
+    return e;
+  };
+  const shaders = createShaderLib({read: readShader});
+  await shaders.load();
+  const targets = createTargets({device, vram: createVramTracker()});
+  targets.resize(320, 180);
+
+  let roofsVer = 1;
+  const roofV = device.createBuffer({label: 'roofV', size: 36 * 3, usage: 0x20});
+  const roofI = device.createBuffer({label: 'roofI', size: 12, usage: 0x10});
+  const roofLeaf = {leaf: 7, origin: [0, 10, -20], radius: 30, vertexBuffer: roofV, indexBuffer: roofI, vertexCount: 3, indexCount: 3};
+  const pools = {
+    geometry: {banks: {VT36: [], VM16: [], index: []}},
+    renderAssets: {
+      roofs: {get version() { return roofsVer; }, getResidentLeaves: () => [roofLeaf]},
+    },
+  };
+  const pass = await createPass({device, targets, pools, scene: {}, shaders});
+  const uniforms = device.createBuffer({label: 'frame', size: 512, usage: 0x40});
+  const makeFrame = (index) => ({
+    index, uniforms, camera: {position: [0, 20, 0], prevPosition: [0, 20, 0]},
+    wrote: new Set(), stats: {calls: 0, triangles: 0},
+    attach: (name) => ({view: targets.get(name).view, loadOp: 'clear', storeOp: 'store'}),
+  });
+  // Frame 0 (AO fallback) -> Frame 1 (AO live -> g2Rev bumps) -> Frame 2 & 3 (steady -> bundle reused!).
+  for (let i = 0; i < 4; i++) {
+    const f = makeFrame(i);
+    pass.prepare(f);
+    pass.encode(device.createCommandEncoder({label: `f${i}`}), f);
+  }
+  const afterSteady = bundlesRecorded;
+  assert.equal(afterSteady, 2, 'roof bundle recorded on frame 0 and AO-ready frame 1, then reused on frames 2 & 3');
+
+  roofsVer = 2;
+  const f4 = makeFrame(4);
+  pass.prepare(f4);
+  pass.encode(device.createCommandEncoder({label: 'f4'}), f4);
+  assert.equal(bundlesRecorded, 3, 'roof bundle rebuilt after roofs.version increment');
+
+  pass.dispose();
+  targets.dispose();
+});
+
+test('engine extracts Base terrain heightfield for crowns, exposes scene.crownsResident, and suppresses overlapping Tyaicoon foliage', async () => {
+  const device = mockDevice();
+  const context = mockContext();
+  const canvas = {width: 320, height: 180, style: {}};
+  let t = 0;
+  let capturedTerrain = null;
+  let crownsArchReady = false;
+  const fakeCrownsPass = {
+    name: 'crowns',
+    budgetMs: {laptop: 1.2, rtx5090: 0.45},
+    get archetypesReady() { return crownsArchReady; },
+    setTerrainHeight(h) { capturedTerrain = h; },
+    resize() {}, prepare() {}, encode() {}, dispose() {},
+  };
+  const engine = await createEngine({
+    adapter: {}, device, canvas, context, format: 'bgra8unorm', shaderRead: readShader,
+    passes: [{name: 'crowns', createPass: () => fakeCrownsPass}],
+    now: () => (t += 0.01),
+  });
+  const presenter = createPresenter({
+    canvas, engine, helper: () => { throw new Error('no helper'); }, raf: () => 1, caf: () => {},
+  });
+  const renderer = presenter.facade();
+
+  // Build a 3x3 Base terrain mesh covering [-100..100, -100..100].
+  const scene = new Scene();
+  const baseGeo = new BufferGeometry();
+  const verts = [];
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) verts.push(-100 + c * 100, 15 + r * 5 - 0.08, -100 + r * 100);
+  baseGeo.setAttribute('position', new BufferAttribute(new Float32Array(verts), 3));
+  baseGeo.setIndex([0, 3, 1, 1, 3, 4, 1, 4, 2, 2, 4, 5, 3, 6, 4, 4, 6, 7, 4, 7, 5, 5, 7, 8]);
+  const baseMesh = new Mesh(baseGeo, new MeshLambertMaterial());
+  baseMesh.name = 'Base terrain';
+  baseMesh.userData.baseLayer = true;
+  scene.add(baseMesh);
+
+  // Add a Tyaicoon synthetic tree inside chunk (0, 0) [0..2000, 0..2000].
+  const veg = new Scene();
+  veg.name = 'Vegetation';
+  const tree = new Mesh(new BoxGeometry(2, 6, 2), new MeshLambertMaterial());
+  tree.name = 'birch leaf sprays';
+  tree.position.set(10, 15, 10);
+  veg.add(tree);
+  scene.add(veg);
+
+  const camera = new PerspectiveCamera(55, 320 / 180, 0.5, 5000);
+  camera.position.set(10, 30, 50);
+  camera.lookAt(10, 15, 10);
+  camera.updateMatrixWorld();
+
+  // Frame 0: Base terrain extracted into GPU heightfield and handed to crowns.setTerrainHeight!
+  renderer.render(scene, camera);
+  assert.ok(engine.scene.terrainHeight, 'scene.terrainHeight populated from Base terrain');
+  assert.equal(capturedTerrain, engine.scene.terrainHeight, 'crowns.setTerrainHeight wired automatically');
+  assert.deepEqual(capturedTerrain.bounds, [-100, -100, 100, 100]);
+  assert.equal(engine.scene.crownsResident, false);
+
+  // Frame 1: tree is resident and drawn in BIN.FOLIAGE while crowns are dormant.
+  renderer.render(scene, camera);
+  const folBefore = engine.scene.drawBuffers.binStart[BIN.FOLIAGE + 1] - engine.scene.drawBuffers.binStart[BIN.FOLIAGE];
+  assert.equal(folBefore, 1, 'Tyaicoon tree draws when crowns are not resident');
+
+  // Now simulate resident Medziu_lajos chunk (0, 0) + loaded archetypes: tree suppressed!
+  engine.pools.renderAssets.crowns = {
+    version: 1, chunkSizeM: 2000,
+    getResidentChunks: () => [{column: 0, row: 0, count: 5000}],
+  };
+  crownsArchReady = true;
+  renderer.render(scene, camera);
+  assert.equal(engine.scene.crownsResident, true, 'scene.crownsResident flips true when crown chunks are resident');
+  const folAfter = engine.scene.drawBuffers.binStart[BIN.FOLIAGE + 1] - engine.scene.drawBuffers.binStart[BIN.FOLIAGE];
+  assert.equal(folAfter, 0, 'overlapping synthetic Tyaicoon tree suppressed once Medziu_lajos crowns cover chunk (0,0)');
+
+  renderer.dispose();
+  assert.ok(device.textures.every((tex) => tex.destroyed), 'terrain heightfield texture destroyed on dispose');
 });

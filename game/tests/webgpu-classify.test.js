@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 import * as THREE from 'three';
 import {BIN, INSTANCE_BYTES, MATERIAL_SLOTS, ORIGIN_BYTES, DRAW_RECORD_BYTES, SLOT} from '../src/webgpu/engine/contract.js';
 import {classify, classifyPart, createCensus, censusSummary, describe, slotForKey} from '../src/webgpu/engine/classify.js';
-import {FULL_WALK_FRAMES, createSceneSync, extractWireLines, foliageLodKind} from '../src/webgpu/engine/scene-sync.js';
+import {FULL_WALK_FRAMES, WALK_BUDGET_NODES, createSceneSync, extractWireLines, foliageLodKind} from '../src/webgpu/engine/scene-sync.js';
 import {LOD_KIND, LOD_KIND_SHIFT} from '../src/webgpu/passes/foliage.js';
 import {createVramTracker} from '../src/webgpu/engine/device.js';
 import {createPoseTracker} from '../src/webgpu/passes/transit.js';
@@ -467,4 +467,24 @@ test('scene sync publishes scene.transit with rigid buses, articulated trolleybu
   const out3 = sync.frame(scene, camera);
   assert.equal(out3.transit.wires.version, 2);
   assert.equal(out3.transit.wires.lines.length, 1);
+});
+
+test('scene sync amortizes large periodic full walks across frames without stalling', () => {
+  const {scene, tiles, camera} = syncScene();
+  const mat = keyed('geo:road');
+  const total = WALK_BUDGET_NODES + 40;
+  for (let i = 0; i < total; i++) mesh(`tile-${i}`, mat, tiles);
+  const sync = createSceneSync();
+  assert.equal(sync.frame(scene, camera).recordCount, total);
+  // Hand-push one sneaky child beyond the per-frame walk budget.
+  const sneaky = mesh('sneaky-road', mat);
+  sneaky.parent = tiles;
+  tiles.children.push(sneaky);
+  let foundAt = -1;
+  for (let f = 1; f <= FULL_WALK_FRAMES + 5; f++) {
+    const out = sync.frame(scene, camera);
+    if (out.recordCount === total + 1) { foundAt = f; break; }
+  }
+  assert.ok(foundAt >= FULL_WALK_FRAMES, `amortized walk finished across multiple frames (found at ${foundAt})`);
+  assert.ok(foundAt <= FULL_WALK_FRAMES + 4, `amortized walk bounded (found at ${foundAt})`);
 });
