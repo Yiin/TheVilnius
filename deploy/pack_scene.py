@@ -175,11 +175,11 @@ def pack_scene(source, target, *, transit_crossings=None, transit_bays=None, tra
     print(f"Packaged {len(names) + 1} scene files into {target}")
 
 
-def pack_render_assets(source, target):
+def pack_render_assets(source, target, limit=LIMIT):
     """Package exactly the files source/index.json names (harness/render_assets.py), each checked for byte count and
     SHA-256 as it is read. Deterministic: sorted names, fixed times and modes, JSON deflated, binaries stored so the
     unpacked files keep byte ranges. Any missing, damaged or oversize item stops the pack and leaves `target` alone.
-    Returns the index."""
+    `limit=None` drops the per-file cap for hosts without Cloudflare's (vilnius.yiin.dev). Returns the index."""
     source, target = Path(source), Path(target)
     index, raw = render_asset_items(source)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -196,7 +196,7 @@ def pack_render_assets(source, target):
                     data = path.read_bytes()
                     if len(data) != item["bytes"] or hashlib.sha256(data).hexdigest() != item["sha256"]:
                         raise ValueError(f"Render-assets size or hash mismatch: {item['key']}")
-                if len(data) > LIMIT:
+                if limit is not None and len(data) > limit:
                     raise ValueError(f"Asset exceeds the Cloudflare 25 MiB limit: {item['key']}")
                 entry = ZipInfo(item["key"])
                 entry.external_attr = 0o100644 << 16
@@ -216,13 +216,15 @@ if __name__ == "__main__":
     parser.add_argument("--lock-target", help="folder of game/dist it unpacks into (default generated/vilnius-tiles, "
                         "or generated/render-assets with --render-assets)")
     parser.add_argument("--render-assets", action="store_true", help="source is a render-assets folder with index.json")
+    parser.add_argument("--no-asset-limit", action="store_true",
+                        help="render-assets only: allow files over 25 MiB, for a host without the Cloudflare limit")
     parser.add_argument("--release", help="release that will carry the archive")
     parser.add_argument("--transit-crossings", type=Path, help="derived at-grade transit conflicts for this network and timetable")
     parser.add_argument("--transit-bays", type=Path, help="certified side stands derived from road widths")
     parser.add_argument("--transit-joins", type=Path, help="estimated routes between consecutive trips")
     args = parser.parse_args()
     if args.render_assets:
-        pack_render_assets(args.source, args.target)
+        pack_render_assets(args.source, args.target, limit=None if args.no_asset_limit else LIMIT)
     else:
         pack_scene(args.source, args.target, transit_crossings=args.transit_crossings,
                    transit_bays=args.transit_bays, transit_joins=args.transit_joins)

@@ -340,6 +340,9 @@ class PackRenderAssetsTest(unittest.TestCase):
         (self.out / "index.json").write_text(json.dumps(index))
         with self.assertRaisesRegex(ValueError, "25 MiB"):
             pack_render_assets(self.out, target)
+        pack_render_assets(self.out, target, limit=None)  # a host without the Cloudflare limit
+        with ZipFile(target) as archive:
+            self.assertEqual(len(archive.read("skyvis/skyvis-0-0-abcd.bin")), LIMIT + 1)
 
     def test_a_missing_or_foreign_index_is_refused(self):
         with self.assertRaises(FileNotFoundError):
