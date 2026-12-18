@@ -39,6 +39,7 @@
     "surf2k_nra": {
       "tier": "surf2k",
       "pack": "nra",
+      "parts": 2,
       "format": "R8G8B8A8_UNORM",
       "ktx_args": [
         "--assign-primaries",

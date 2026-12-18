@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -88,6 +89,41 @@ class RealManifestTests(unittest.TestCase):
         for name, spec in arrays.items():
             self.assertIn("basis-lz" if name.endswith("albedo") else "uastc", spec["ktx_args"])
 
+    def test_hero_nra_ships_as_two_six_layer_files_with_rdo_and_zstd(self):
+        spec = self.manifest["arrays"]["surf2k_nra"]
+        self.assertEqual(spec["parts"], 2)
+        self.assertEqual(mp.array_files("surf2k_nra", 2), ["surf2k_nra_0", "surf2k_nra_1"])
+        self.assertEqual(mp.array_files("surf1k_nra", 1), ["surf1k_nra"])
+        for flag in ("--uastc-rdo", "--uastc-rdo-l", "--zstd"):
+            self.assertIn(flag, spec["ktx_args"])
+
+    def test_parts_must_divide_the_layer_count(self):
+        broken = json.loads(json.dumps(self.manifest))
+        broken["arrays"]["surf2k_nra"]["parts"] = 5
+        with self.assertRaisesRegex(mp.MaterialError, "parts must divide"):
+            mp.validate_manifest(broken)
+
+    def test_encoder_passes_the_manifest_flags_and_refuses_a_file_over_the_cap(self):
+        spec = FIXTURE["arrays"]["tiny_nra"]
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root) / "a.ktx2"
+            for size, ok in ((mp.FILE_CAP - 1, True), (mp.FILE_CAP, False)):
+                def fake(command, **_):
+                    self.assertEqual(command[:2], ["ktx", "create"])
+                    self.assertIn("--zstd", command)
+                    Path(command[-1]).write_bytes(b"x" * size)
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                with patch("subprocess.run", side_effect=fake):
+                    if ok:
+                        mp.encode_array("ktx", spec, [Path("l0.png")], out)
+                        self.assertTrue(out.is_file())
+                    else:
+                        out.unlink()
+                        with self.assertRaisesRegex(mp.MaterialError, "Cloudflare file cap"):
+                            mp.encode_array("ktx", spec, [Path("l0.png")], out)
+                        self.assertFalse(out.exists())
+                        self.assertFalse(out.with_name(out.name + ".part").exists())
+
     def test_every_source_url_stays_on_the_two_cc0_hosts(self):
         for s in self.manifest["surfaces"]:
             for url, _ in mp.source_files(s).values():
@@ -150,6 +186,22 @@ class FixtureTests(unittest.TestCase):
         surface = self.manifest["surfaces"][1]
         _, nra = mp.pack_surface(surface, mp.fetch_surface(surface, self.cache / "materials", offline=True), SIZE)
         self.assertEqual(nra.getpixel((0, 0))[3], 255)
+
+    def test_split_array_encodes_one_file_per_half_of_the_layers(self):
+        manifest = copy.deepcopy(self.manifest)
+        manifest["arrays"]["tiny_nra"]["parts"] = 2
+        seen = {}
+
+        def fake_encode(ktx, spec, layers, out):
+            seen[out.name] = [p.name for p in layers]
+            out.write_bytes(b"k")
+        with patch.object(mp, "find_ktx", return_value="ktx"), patch.object(mp, "ktx_version", return_value="4.4.2"), \
+                patch.object(mp, "encode_array", side_effect=fake_encode):
+            receipts = mp.build(manifest, self.cache, offline=True, log=lambda _: None)
+        self.assertEqual(sorted(receipts["arrays"]), ["tiny_albedo", "tiny_nra_0", "tiny_nra_1"])
+        self.assertEqual(seen["tiny_nra_0.ktx2"], ["layer_00.png"])
+        self.assertEqual(seen["tiny_nra_1.ktx2"], ["layer_01.png"])
+        self.assertEqual(receipts["arrays"]["tiny_nra_1"]["first_layer"], 1)
 
     def test_build_without_ktx_names_the_fix(self):
         with patch.object(mp, "find_ktx", return_value=None):

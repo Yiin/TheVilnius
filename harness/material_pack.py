@@ -28,6 +28,7 @@ SOURCES = ("polyhaven", "ambientcg")
 PACKS = ("albedo", "nra")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 USER_AGENT = "vilnius-material-pack/1"
+FILE_CAP = 25 * 1024 * 1024  # Cloudflare Pages per-file limit; every encoded .ktx2 must stay below it
 
 
 class MaterialError(RuntimeError):
@@ -78,6 +79,9 @@ def validate_manifest(manifest, require_hashes=True):
     for name, spec in arrays.items():
         need(spec.get("pack") in PACKS and name == f"{spec.get('tier')}_{spec['pack']}", f"array {name} is inconsistent")
         need(spec.get("format") and isinstance(spec.get("ktx_args"), list), f"array {name} needs format and ktx_args")
+        layers, parts = tiers.get(spec.get("tier"), {}).get("layers"), spec.get("parts", 1)
+        need(isinstance(parts, int) and parts >= 1 and layers and layers % parts == 0,
+             f"array {name}: parts must divide the {layers} layers")
     seen_ids = set()
     for tier, tspec in tiers.items():
         size = tspec.get("size")
@@ -211,7 +215,17 @@ def encode_array(ktx, spec, layers, out):
         part.unlink(missing_ok=True)
         lines = [l for l in (result.stderr + result.stdout).splitlines() if l.strip() and "warning" not in l]
         raise MaterialError(f"ktx create failed for {out.name}: {' | '.join(lines)[:400]}")
+    size = part.stat().st_size
+    if size >= FILE_CAP:
+        part.unlink(missing_ok=True)
+        raise MaterialError(f"{out.name} is {size} bytes, over the {FILE_CAP} byte Cloudflare file cap. "
+                            f'Raise "parts" for this array in the manifest.')
     os.replace(part, out)
+
+
+def array_files(name, parts):
+    """File stems of one array: the name itself, or name_0..name_{parts-1} when the array is split."""
+    return [name] if parts == 1 else [f"{name}_{i}" for i in range(parts)]
 
 
 def build(manifest, cache, offline=False, ktx=None, force=False, fetch=download, log=print):
@@ -234,30 +248,37 @@ def build(manifest, cache, offline=False, ktx=None, force=False, fetch=download,
         for pack in PACKS:
             name = f"{tier}_{pack}"
             spec = manifest["arrays"][name]
-            out = root / f"{name}.ktx2"
+            parts = spec.get("parts", 1)
+            stems = array_files(name, parts)
             key = sha256_bytes(json.dumps([spec, tspec, [(s["layer"], s["sha256"]) for s in surfaces], found],
                                           sort_keys=True).encode())
-            prior = old.get("arrays", {}).get(name, {})
-            if not force and prior.get("input_key") == key and out.is_file() and sha256_file(out) == prior.get("sha256"):
+            outs = [root / f"{stem}.ktx2" for stem in stems]
+            priors = [old.get("arrays", {}).get(stem, {}) for stem in stems]
+            if not force and all(p.get("input_key") == key and o.is_file() and sha256_file(o) == p.get("sha256")
+                                 for o, p in zip(outs, priors)):
                 log(f"{name}: up to date")
-                receipts["arrays"][name] = prior
+                receipts["arrays"].update(zip(stems, priors))
                 continue
             if tier not in packed:
                 packed[tier] = {s["layer"]: pack_surface(s, inputs[s["layer"]], tspec["size"]) for s in surfaces}
-            work = root / "work" / name
-            shutil.rmtree(work, ignore_errors=True)
-            work.mkdir(parents=True)
-            files = []
-            for s in surfaces:
-                image = packed[tier][s["layer"]][PACKS.index(pack)]
-                files.append(work / f"layer_{s['layer']:02d}.png")
-                image.save(files[-1], optimize=False)
-            log(f"{name}: encoding {len(files)} layers at {tspec['size']}px")
-            encode_array(ktx, spec, files, out)
-            shutil.rmtree(work, ignore_errors=True)
-            receipts["arrays"][name] = {
-                "input_key": key, "layers": [s["id"] for s in surfaces],
-                "bytes": out.stat().st_size, "sha256": sha256_file(out)}
+            per_part = len(surfaces) // parts
+            for index, (stem, out) in enumerate(zip(stems, outs)):
+                chunk = surfaces[index * per_part:(index + 1) * per_part]
+                work = root / "work" / stem
+                shutil.rmtree(work, ignore_errors=True)
+                work.mkdir(parents=True)
+                files = []
+                for s in chunk:
+                    image = packed[tier][s["layer"]][PACKS.index(pack)]
+                    files.append(work / f"layer_{s['layer']:02d}.png")
+                    image.save(files[-1], optimize=False)
+                log(f"{stem}: encoding {len(files)} layers at {tspec['size']}px")
+                encode_array(ktx, spec, files, out)
+                shutil.rmtree(work, ignore_errors=True)
+                receipts["arrays"][stem] = {
+                    "input_key": key, "array": name, "first_layer": chunk[0]["layer"],
+                    "layers": [s["id"] for s in chunk],
+                    "bytes": out.stat().st_size, "sha256": sha256_file(out)}
     write_json(receipt_path, receipts)
     return receipts
 
