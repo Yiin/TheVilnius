@@ -91,7 +91,7 @@ function fakeContext() {
 }
 
 // A pass that records its calls. gpuPasses = number of render passes it begins in encode().
-function recordingPass(name, calls, {gpuPasses = 1, late = false, shadow = false, present = false, attach = null} = {}) {
+function recordingPass(name, calls, {gpuPasses = 1, late = false, shadow = false, reflect = false, present = false, attach = null} = {}) {
   const pass = {
     name, budgetMs: {laptop: 1, rtx5090: 0.5},
     resize: (w, h) => calls.push(`${name}.resize(${w}x${h})`),
@@ -108,6 +108,7 @@ function recordingPass(name, calls, {gpuPasses = 1, late = false, shadow = false
   };
   if (late) pass.encodeLate = () => calls.push(`${name}.late`);
   if (shadow) pass.encodeShadow = () => {};
+  if (reflect) pass.encodeReflection = () => {};
   return pass;
 }
 
@@ -141,7 +142,8 @@ test('frame graph runs prepare, encode and encodeLate in pass order, then resolv
   const profiler = createGpuProfiler({device});
   const calls = [];
   const passes = BLUEPRINT_ORDER.map((name) => ({name, createPass: () => recordingPass(name, calls, {
-    late: name === 'cull' || name === 'opaque', shadow: name === 'opaque', present: name === 'post'})}));
+    late: name === 'cull' || name === 'opaque', shadow: name === 'opaque', reflect: name === 'opaque' || name === 'transit',
+    present: name === 'post'})}));
   const graph = await createFrameGraph({ctx: graphCtx(device, profiler), passes, format: 'bgra8unorm'});
   assert.deepEqual(graph.order, BLUEPRINT_ORDER);
   graph.resize(640, 360);
@@ -155,6 +157,8 @@ test('frame graph runs prepare, encode and encodeLate in pass order, then resolv
     'cull.late', 'opaque.late',
   ]);
   assert.deepEqual(frame.casters.map((p) => p.name), ['opaque']);
+  assert.deepEqual(frame.reflectors.map((p) => p.name), BLUEPRINT_ORDER.filter((n) => n === 'opaque' || n === 'transit'),
+    'reflectors include passes without encodeShadow');
   const types = device.log.map((e) => e.type);
   assert.ok(types.indexOf('resolve') < types.indexOf('finish'), 'timestamps resolve inside the frame encoder');
   assert.ok(types.indexOf('finish') < types.indexOf('submit'));

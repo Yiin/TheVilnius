@@ -68,6 +68,7 @@ export async function createFrameGraph({ctx, passes = PASSES, format, now = () =
   }));
   const live = created.filter(Boolean);
   const casters = live.filter((p) => typeof p.pass.encodeShadow === 'function').map((p) => p.pass);
+  const reflectors = live.filter((p) => typeof p.pass.encodeReflection === 'function').map((p) => p.pass);
   let blit = null;          // {pipeline, layout}, created on first use
   let blitGroup = null, blitGeneration = -1;
 
@@ -109,6 +110,7 @@ export async function createFrameGraph({ctx, passes = PASSES, format, now = () =
     get order() { return live.map((p) => p.name); },
     passes: live.map((p) => p.pass),
     casters,
+    reflectors,
 
     /** Reallocate targets on a size change and tell every pass. Returns true when the size changed. */
     resize(width, height) {
@@ -119,12 +121,13 @@ export async function createFrameGraph({ctx, passes = PASSES, format, now = () =
 
     /**
      * Encode and submit one frame. frame: the engine's per-frame state; the graph adds attach(), wrote,
-     * casters, presented and stats. Returns frame.stats.
+     * casters, reflectors (passes with encodeReflection), presented and stats. Returns frame.stats.
      */
     run(frame) {
       frame.wrote = new Set();
       frame.presented = false;
       frame.casters = casters;
+      frame.reflectors = reflectors;
       frame.stats = frame.stats ?? {calls: 0, triangles: 0};
       // Attachment for a screen target. The first writer this frame clears it, later writers load.
       frame.attach = (name, overrides = {}) => {

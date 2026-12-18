@@ -213,6 +213,17 @@ test('water encodes mirror, 4 filter levels, 2 copies and the shade; nothing at 
   assert.deepEqual(shade.calls.filter((c) => c[0] === 'drawIndexed').map((c) => c[5]), [0, 1], 'firstInstance = draw record');
   assert.equal(on.frame.stats.calls, 3);
 
+  // A reflector without encodeShadow draws into the mirror when the graph hands frame.reflectors.
+  const mirrorOnly = [];
+  device.log.length = 0;
+  const reflFrame = {index: 0, time: 12, width: W, height: H, camera: cameraAt([0, 120, 0], [0, -0.3, -1]), scene: sceneWith([neris]),
+    uniforms: {frame: 1}, stats: {calls: 0, triangles: 0}, wrote: new Set(['hdr', 'depth']), casters: [],
+    reflectors: [{encodeReflection: (rp, info) => mirrorOnly.push(info)}], attach: (name) => ({view: name})};
+  pass.prepare(reflFrame);
+  pass.encode(device.encoder, reflFrame);
+  assert.equal(mirrorOnly.length, 1);
+  assert.equal(reflections.length, 1, 'casters are ignored when reflectors is set');
+
   // Looking away from the river: no pass, no copy, no buffer write.
   const off = run([0, 0.3, 1], [neris, vilnele]);
   assert.deepEqual([off.renders.length, off.copies.length, off.writes.length], [0, 0, 0]);

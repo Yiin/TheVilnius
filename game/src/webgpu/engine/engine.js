@@ -19,7 +19,7 @@ import {createLights} from './lights.js';
 import {createRenderAssets} from './render-assets.js';
 
 // GPUBufferUsage bit values from the WebGPU spec (the global is browser-only).
-const BUFFER_UNIFORM = 0x40, BUFFER_COPY_DST = 0x8;
+const BUFFER_UNIFORM = 0x40, BUFFER_COPY_DST = 0x8, BUFFER_COPY_SRC = 0x4;
 // Far end of the light clusters' log depth slices (metres). Lamps beyond it do not light the scene.
 export const CLUSTER_FAR_M = 5000;
 const DEFAULT_FOV_DEG = 50;
@@ -106,7 +106,7 @@ export async function createEngine({adapter, device, canvas, context, format, pa
   const targets = createTargets({device});
   // Mirror of the rendered three scene for the passes. engine/scene-sync.js (P2-08) fills it from P2-10 on.
   const scene = {three: null, camera: null, draws: [], lights: [], sun: null, shadowRefresh: new Set()};
-  const uniforms = device.createBuffer({label: 'vt:frame', size: FRAME_BYTES, usage: BUFFER_UNIFORM | BUFFER_COPY_DST});
+  const uniforms = device.createBuffer({label: 'vt:frame', size: FRAME_BYTES, usage: BUFFER_UNIFORM | BUFFER_COPY_DST | BUFFER_COPY_SRC});
   track('drawlists/frame', FRAME_BYTES);
   const frameData = new ArrayBuffer(FRAME_BYTES);
 

@@ -21,7 +21,7 @@
 // Reflection hook: a pass draws its geometry into the mirror with
 //   encodeReflection(renderPass, {viewProj, planeY, frontFace: 'cw', colorFormat, depthFormat, width, height})
 // viewProj is camera-relative (Float32Array, column-major, reverse-Z with the oblique clip); mirrored
-// triangles wind the other way, hence frontFace 'cw'. The pass looks for it on frame.casters.
+// triangles wind the other way, hence frontFace 'cw'. The pass looks for it on frame.reflectors (frame.casters when absent).
 
 import {BIN, DEPTH} from '../engine/contract.js';
 import {track, untrack} from '../engine/device.js';
@@ -468,7 +468,7 @@ async function build(ctx) {
         frame.stats.calls++;
         const info = {viewProj: Float32Array.from(plan.mirror.viewProj), planeY: plan.planeY, frontFace: 'cw',
           colorFormat: HDR, depthFormat: DEPTH.format, width: tex.mw, height: tex.mh, scissor: r};
-        for (const p of frame.casters ?? []) {
+        for (const p of frame.reflectors ?? frame.casters ?? []) {
           if (typeof p.encodeReflection === 'function' && p !== pass) p.encodeReflection(rp, info);
         }
         rp.end();
