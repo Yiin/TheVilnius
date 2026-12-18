@@ -1,11 +1,758 @@
-// Pass "opaque" (ARCH1 3.9, 4): Opaque depth + forward shading (detail, massing, ground), encodeShadow and encodeLate.
+// Pass "opaque" (ARCH1 3.2, 3.3, 3.9, 4; beads P2-10 & vilnius-yxl.65):
+// Whole-city opaque forward pass (detail VT36, massing VM16 with owner collapse, ground, resident Pastatai_3D roofs),
+// plus encodeLate (phase-2 Hi-Z survivors), encodeShadow (per-cascade frustum-culled casters) and encodeReflection
+// (Neris & Vilnele river mirror for passes/water.js).
 // Budget: 3.25 ms on RTX 4080 Laptop, 1.25 ms on RTX 5090.
-// P2-09 stub: the feature is off. P2-10 replaces this whole file with the same export.
-// createPass(ctx) gets ctx = {device, contract, targets, pools, profiler, scene, shaders} and returns
-// {name, budgetMs: {laptop, rtx5090}, resize(w, h), prepare(frame), encode(encoder, frame),
-//  encodeShadow?(pass, cascade), encodeLate?(encoder, frame), dispose()}, or null when the feature is off
-// (or a Promise of either, so a pass can await ctx.shaders.load() first).
 
+import {
+  BIN, BIND_GROUP_LAYOUTS, DEPTH, INDEX_FORMAT, INDIRECT_ARGS_BYTES, MATERIAL_TABLE_BYTES,
+  SLOT, VM16_LAYOUT, VT36_LAYOUT, WGSL_CONSTANTS,
+} from '../engine/contract.js';
+import {track, untrack} from '../engine/device.js';
+import {createMaterialTable} from '../engine/material-table.js';
+import {TEXTURE_USAGE} from '../engine/targets.js';
+import {binSlots, frustumPlanes, sphereInFrustum} from './cull.js';
+import {SHADOW} from './shadows.js';
+
+// WebGPU enum values (globals are browser-only).
+const BUF = Object.freeze({COPY_DST: 0x8, UNIFORM: 0x40, STORAGE: 0x80});
+const STAGE = Object.freeze({VERTEX: 1, FRAGMENT: 2});
+const U = TEXTURE_USAGE;
+
+export const OP_FLAG = Object.freeze({
+  MASS_GROUND: 0x10000,
+  BASE_TERRAIN: 0x20000,
+  SWAPPED_ROOF: 0x40000,
+});
+
+export const OWNER_HEADER_WORDS = 8;
+export const AUX_BYTES = 96;
+const AUX_STRIDE = 256;          // minUniformBufferOffsetAlignment
+const AUX_SLOTS = 4;             // 0..2 shadow cascades, 3 reflection mirror
+const CASCADES_BYTES = 224;
+const OPAQUE_FORMATS = Object.freeze(['rgba16float', 'rg16float', 'rgba8unorm']);
+const GROUND_SLOT = SLOT['orthophoto ground'];
+const NO_INSTANCE = WGSL_CONSTANTS.NO_INSTANCE;
+
+// --- Pure helpers (shared with tests and engine.js) --------------------------------------------------------
+
+const signNotZero = (v) => (v < 0 ? -1 : 1);
+
+/** Exact JS mirror of opaque.wgsl octEncodeZ (matches engine/convert.js and shaders/ao.wgsl). */
+export function octEncodeZ(x, y, z) {
+  const l1 = Math.abs(x) + Math.abs(y) + Math.abs(z);
+  if (!(l1 > 0)) return [0, 1];
+  let u = x / l1, v = y / l1;
+  if (z < 0) [u, v] = [(1 - Math.abs(v)) * signNotZero(u), (1 - Math.abs(u)) * signNotZero(v)];
+  return [u, v];
+}
+
+/** Exact JS mirror of opaque.wgsl / ao.wgsl octDecodeZ. */
+export function octDecodeZ(ex, ey) {
+  const z = 1 - Math.abs(ex) - Math.abs(ey);
+  let x = ex, y = ey;
+  if (z < 0) [x, y] = [(1 - Math.abs(ey)) * signNotZero(ex), (1 - Math.abs(ex)) * signNotZero(ey)];
+  const len = Math.hypot(x, y, z) || 1;
+  return [x / len, y / len, z / len];
+}
+
+/**
+ * Pack the massing owner-leaf bitset buffer (group 1 binding 4): 8-word header + bitset words.
+ * Header: [f32 frameX, f32 frameZ, f32 chunkSize, f32 leafSize, i32 rectX, i32 rectZ, u32 rectW, u32 rectH].
+ */
+export function packOwnerBits({frame = [0, 0], chunkSize = 2000, leafSize = 500, rect = [0, 0, 0, 0], data = null} = {}) {
+  const w = Math.max(0, rect[2] | 0), h = Math.max(0, rect[3] | 0);
+  const bitWords = Math.max(1, Math.ceil((w * h) / 32));
+  const out = new Uint32Array(OWNER_HEADER_WORDS + bitWords);
+  const dv = new DataView(out.buffer);
+  dv.setFloat32(0, frame[0] ?? 0, true);
+  dv.setFloat32(4, frame[1] ?? 0, true);
+  dv.setFloat32(8, chunkSize > 0 ? chunkSize : 2000, true);
+  dv.setFloat32(12, leafSize > 0 ? leafSize : 500, true);
+  dv.setInt32(16, rect[0] | 0, true);
+  dv.setInt32(20, rect[1] | 0, true);
+  dv.setUint32(24, w, true);
+  dv.setUint32(28, h, true);
+  if (data && w > 0 && h > 0) {
+    const n = Math.min(w * h, data.length);
+    for (let i = 0; i < n; i++) {
+      if (data[i] > 127) out[OWNER_HEADER_WORDS + (i >>> 5)] |= 1 << (i & 31);
+    }
+  }
+  return out;
+}
+
+/** Pure JS mirror of opaque.wgsl massDrawn(leaf). */
+export function isLeafDrawn(ownerWords, leafX, leafZ) {
+  if (!ownerWords || ownerWords.length <= OWNER_HEADER_WORDS) return false;
+  const dv = new DataView(ownerWords.buffer, ownerWords.byteOffset, ownerWords.byteLength);
+  const ox = dv.getInt32(16, true), oz = dv.getInt32(20, true);
+  const w = dv.getUint32(24, true), h = dv.getUint32(28, true);
+  const tx = leafX - ox, tz = leafZ - oz;
+  if (tx < 0 || tz < 0 || tx >= w || tz >= h) return false;
+  const bit = tz * w + tx;
+  const word = OWNER_HEADER_WORDS + (bit >>> 5);
+  return word < ownerWords.length && ((ownerWords[word] & (1 << (bit & 31))) !== 0);
+}
+
+/** Pure JS mirror of opaque.wgsl massOwnerCollapsed (exact Tyaicoon massing.js:124-142). */
+export function isMassingOwnerCollapsed(ownerWords, chunkWorldX, chunkWorldZ, ownerByte) {
+  const massCode = ownerByte & WGSL_CONSTANTS.VM_OWNER_CODE_MASK;
+  if (massCode === 0 || !ownerWords || ownerWords.length <= OWNER_HEADER_WORDS) return false;
+  const dv = new DataView(ownerWords.buffer, ownerWords.byteOffset, ownerWords.byteLength);
+  const fx = dv.getFloat32(0, true), fz = dv.getFloat32(4, true);
+  const chunkSize = Math.max(dv.getFloat32(8, true), 1);
+  const cx = Math.floor((chunkWorldX + fx) / chunkSize);
+  const cz = Math.floor((chunkWorldZ + fz) / chunkSize);
+  const k = massCode - 1;
+  const q = Math.trunc(k / 6);
+  const lx = cx * 4 - 1 + (k - q * 6);
+  const lz = cz * 4 - 1 + q;
+  return isLeafDrawn(ownerWords, lx, lz);
+}
+
+/** Pack OpaqueAux uniform (96 B) for shadow cascades and reflection mirror. */
+export function packOpaqueAux(viewProj, param0 = [0, 0, 0, 0], param1 = [0, 0, 0, 0], out = new Float32Array(AUX_BYTES / 4)) {
+  out.set(viewProj, 0);
+  out.set(param0, 16);
+  out.set(param1, 20);
+  return out;
+}
+
+/**
+ * Build direct-draw (recordId, instanceId) visibleIds pairs + per-record pair offsets.
+ * Matches cull.wgsl visibleOut pair layout so direct, shadow, and reflection draws share the exact same vertex shader.
+ * When binStart is supplied, only packs opaque bins (VT36_OPAQUE + VM16_MASSING) so large foliage bins are skipped.
+ */
+export function packDirectPairs(recordCount, recordsBuffer, out = null, binStart = null) {
+  const dv = new DataView(recordsBuffer);
+  const ranges = binStart
+    ? [[binStart[BIN.VT36_OPAQUE], binStart[BIN.VT36_OPAQUE + 1]], [binStart[BIN.VM16_MASSING], binStart[BIN.VM16_MASSING + 1]]]
+    : [[0, recordCount]];
+  let totalPairs = 0;
+  for (const [s, e] of ranges) {
+    for (let i = s; i < e; i++) totalPairs += dv.getUint32(i * 64 + 36, true); // instCount
+  }
+  const pairs = out && out.length >= totalPairs * 2 ? out : new Uint32Array(Math.max(2, totalPairs * 2));
+  const offsets = new Uint32Array(recordCount);
+  let cursor = 0;
+  for (const [s, e] of ranges) {
+    for (let i = s; i < e; i++) {
+      const firstInst = dv.getUint32(i * 64 + 32, true);
+      const instCount = dv.getUint32(i * 64 + 36, true);
+      offsets[i] = cursor;
+      for (let j = 0; j < instCount; j++) {
+        const p = (cursor + j) * 2;
+        pairs[p] = i;
+        pairs[p + 1] = firstInst === NO_INSTANCE ? NO_INSTANCE : firstInst + j;
+      }
+      cursor += instCount;
+    }
+  }
+  return {pairs, offsets, pairCount: totalPairs};
+}
+
+// --- Pass implementation -----------------------------------------------------------------------------------
+
+/** Returns null synchronously on minimal/mock devices; else a Promise of the opaque pass. */
 export function createPass(ctx) {
-  return null;
+  const device = ctx?.device;
+  if (typeof device?.createRenderPipeline !== 'function'
+      || typeof device?.createBindGroupLayout !== 'function'
+      || typeof device?.createPipelineLayout !== 'function'
+      || typeof device?.createSampler !== 'function'
+      || !ctx.shaders || !ctx.targets) {
+    return null;
+  }
+  return build(ctx);
+}
+
+async function build(ctx) {
+  const {device, targets, pools, scene, shaders} = ctx;
+  const include = ['common', 'sky-sample', 'shadow-sample', 'cluster-sample', 'ao-sample', 'lighting', 'material', 'ground'];
+  await shaders.load([...include, 'opaque']);
+  const module = shaders.createModule(device, 'vt:opaque', shaders.compose({name: 'opaque'}, {include}));
+
+  // Explicit contract bind group layouts (groups 0, 1, 2) + pass-local aux (group 3).
+  const g0Layout = device.createBindGroupLayout(BIND_GROUP_LAYOUTS.frame);
+  const g1Layout = device.createBindGroupLayout(BIND_GROUP_LAYOUTS.scene);
+  const g2Layout = device.createBindGroupLayout(BIND_GROUP_LAYOUTS.lighting);
+  const emptyLayout = device.createBindGroupLayout({label: 'vt:opaque:empty', entries: []});
+  const auxLayout = device.createBindGroupLayout({label: 'vt:opaque:g3', entries: [
+    {binding: 0, visibility: STAGE.VERTEX, buffer: {type: 'uniform'}}]});
+
+  const mainLayout = device.createPipelineLayout({label: 'vt:opaque:main', bindGroupLayouts: [g0Layout, g1Layout, g2Layout]});
+  const reflectLayout = device.createPipelineLayout({label: 'vt:opaque:reflect', bindGroupLayouts: [g0Layout, g1Layout, emptyLayout, auxLayout]});
+  const shadowLayout = device.createPipelineLayout({label: 'vt:opaque:shadow', bindGroupLayouts: [emptyLayout, g1Layout, emptyLayout, auxLayout]});
+
+  const mainTargets = OPAQUE_FORMATS.map((format) => ({format}));
+  const mainDepth = {format: DEPTH.format, depthWriteEnabled: true, depthCompare: DEPTH.compare};
+  const shadowFormat = targets.shadowCascades?.format ?? DEPTH.format;
+  const shadowDepth = {format: shadowFormat, depthWriteEnabled: true, depthCompare: DEPTH.compare, depthBias: 0, depthBiasSlopeScale: -1.0};
+
+  const mainPipe = (label, vs, bufferLayout) => device.createRenderPipeline({
+    label: `vt:opaque:${label}`, layout: mainLayout,
+    vertex: {module, entryPoint: vs, buffers: [bufferLayout]},
+    fragment: {module, entryPoint: 'opaqueFs', targets: mainTargets},
+    primitive: {topology: 'triangle-list', cullMode: 'none'},
+    depthStencil: mainDepth,
+  });
+  const reflectPipe = (label, vs, bufferLayout) => device.createRenderPipeline({
+    label: `vt:opaque:${label}`, layout: reflectLayout,
+    vertex: {module, entryPoint: vs, buffers: [bufferLayout]},
+    fragment: {module, entryPoint: 'opaqueReflectFs', targets: [{format: 'rgba16float'}]},
+    primitive: {topology: 'triangle-list', cullMode: 'none'},
+    depthStencil: mainDepth,
+  });
+  const shadowPipe = (label, vs, bufferLayout) => device.createRenderPipeline({
+    label: `vt:opaque:${label}`, layout: shadowLayout,
+    vertex: {module, entryPoint: vs, buffers: [bufferLayout]},
+    primitive: {topology: 'triangle-list', cullMode: 'none'},
+    depthStencil: shadowDepth,
+  });
+
+  const pipes = {
+    vt36: mainPipe('vt36', 'opaqueVt36Vs', VT36_LAYOUT),
+    vm16: mainPipe('vm16', 'opaqueVm16Vs', VM16_LAYOUT),
+    roof: mainPipe('roof', 'opaqueRoofVs', VT36_LAYOUT),
+    reflectVt36: reflectPipe('reflect-vt36', 'opaqueReflectVt36Vs', VT36_LAYOUT),
+    reflectVm16: reflectPipe('reflect-vm16', 'opaqueReflectVm16Vs', VM16_LAYOUT),
+    shadowVt36: shadowPipe('shadow-vt36', 'opaqueShadowVt36Vs', VT36_LAYOUT),
+    shadowVm16: shadowPipe('shadow-vm16', 'opaqueShadowVm16Vs', VM16_LAYOUT),
+    shadowRoof: shadowPipe('shadow-roof', 'opaqueShadowRoofVs', VT36_LAYOUT),
+  };
+
+  // Fixed resources (P3-04 material table syncs with textures.version).
+  const materialTable = createMaterialTable({device, textures: pools?.textures ?? null});
+  track('materials/table', MATERIAL_TABLE_BYTES);
+
+  const auxBuf = device.createBuffer({label: 'vt:opaque:aux', size: AUX_STRIDE * AUX_SLOTS, usage: BUF.UNIFORM | BUF.COPY_DST});
+  track('drawlists/opaque-aux', AUX_STRIDE * AUX_SLOTS);
+  const auxData = new Float32Array(AUX_BYTES / 4);
+
+  const repeatSampler = device.createSampler({label: 'vt:opaque:repeat', magFilter: 'linear', minFilter: 'linear',
+    mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 8});
+  const clampSampler = device.createSampler({label: 'vt:opaque:clamp', magFilter: 'linear', minFilter: 'linear',
+    addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge'});
+
+  const emptyGroup = device.createBindGroup({label: 'vt:opaque:empty', layout: emptyLayout, entries: []});
+  const auxGroups = Array.from({length: AUX_SLOTS}, (_, i) => device.createBindGroup({
+    label: `vt:opaque:aux:${i}`, layout: auxLayout,
+    entries: [{binding: 0, resource: {buffer: auxBuf, offset: i * AUX_STRIDE, size: AUX_BYTES}}],
+  }));
+
+  // Lightweight fallback textures/buffers for optional passes (sky, shadows, clusters, ao, ground, renderAssets).
+  const fbTex = (label, size, format, dimension = '2d', extraUsage = 0) =>
+    device.createTexture({label: `vt:opaque:fb:${label}`, size, format, dimension, usage: U.TEXTURE_BINDING | U.COPY_DST | extraUsage});
+  const fb = {
+    trans: fbTex('trans', [1, 1], 'rgba16float'),
+    sky: fbTex('sky', [1, 1], 'rgba16float'),
+    aerial: fbTex('aerial', [1, 1, 1], 'rgba16float', '3d'),
+    shadowDepth: fbTex('shadow', [1, 1, 1], 'depth32float', '2d', U.RENDER_ATTACHMENT),
+    shadowSampler: device.createSampler({label: 'vt:opaque:fb:shadow', compare: 'greater-equal'}),
+    cascades: device.createBuffer({label: 'vt:opaque:fb:cascades', size: CASCADES_BYTES, usage: BUF.UNIFORM | BUF.COPY_DST}),
+    ao: fbTex('ao', [1, 1], 'r8unorm'),
+    skyVis: fbTex('skyvis', [1, 1], 'rgba8unorm'),
+    surf2d: fbTex('surf', [1, 1, 1], 'rgba8unorm'),
+    ortho: fbTex('ortho', [1, 1, 1], 'rgba8unorm-srgb'),
+    nearGround: fbTex('near', [1, 1, 1], 'rgba8uint'),
+    storage: device.createBuffer({label: 'vt:opaque:fb:storage', size: 64, usage: BUF.STORAGE | BUF.COPY_DST}),
+  };
+  device.queue.writeTexture?.({texture: fb.ao}, new Uint8Array([255]), {bytesPerRow: 1}, [1, 1]);
+  device.queue.writeTexture?.({texture: fb.skyVis}, new Uint8Array([255, 255, 255, 255]), {bytesPerRow: 4}, [1, 1]);
+  const fbViews = {
+    trans: fb.trans.createView(),
+    sky: fb.sky.createView(),
+    aerial: fb.aerial.createView({dimension: '3d'}),
+    shadowDepth: fb.shadowDepth.createView({dimension: '2d-array'}),
+    ao: fb.ao.createView(),
+    skyVis: fb.skyVis.createView(),
+    surf2d: fb.surf2d.createView({dimension: '2d-array'}),
+    ortho: fb.ortho.createView({dimension: '2d-array'}),
+    nearGround: fb.nearGround.createView({dimension: '2d-array'}),
+  };
+
+  // Direct-draw visibleIds buffer (also used by encodeShadow and encodeReflection for per-view CPU-culled draws).
+  let directBuf = null, directCap = 0, directBytes = 0;
+  let directPairs = new Uint32Array(0), directOffsets = new Uint32Array(0), directGen = -1;
+  function ensureDirectVisible(pairCount) {
+    const needWords = Math.max(2, pairCount * 2);
+    if (needWords <= directCap) return;
+    if (directBuf) { directBuf.destroy?.(); untrack('drawlists/opaque-visible', directBytes); }
+    directCap = Math.max(256, 2 ** Math.ceil(Math.log2(needWords)));
+    directBytes = directCap * 4;
+    directBuf = device.createBuffer({label: 'vt:opaque:direct-visible', size: directBytes, usage: BUF.STORAGE | BUF.COPY_DST});
+    track('drawlists/opaque-visible', directBytes);
+    directPairs = new Uint32Array(directCap);
+  }
+
+  // Per-leaf origins buffer for resident Pastatai_3D roofs.
+  let roofOriginsBuf = null, roofOriginsCap = 0, roofOriginsBytes = 0, roofOriginsData = new Float32Array(0);
+  function ensureRoofOrigins(leafCount) {
+    if (leafCount <= roofOriginsCap) return;
+    if (roofOriginsBuf) { roofOriginsBuf.destroy?.(); untrack('drawlists/opaque-roof-origins', roofOriginsBytes); }
+    roofOriginsCap = Math.max(16, 2 ** Math.ceil(Math.log2(leafCount)));
+    roofOriginsBytes = roofOriginsCap * 32; // 2 * vec4f per leaf
+    roofOriginsBuf = device.createBuffer({label: 'vt:opaque:roof-origins', size: roofOriginsBytes, usage: BUF.STORAGE | BUF.COPY_DST});
+    track('drawlists/opaque-roof-origins', roofOriginsBytes);
+    roofOriginsData = new Float32Array(roofOriginsCap * 8);
+  }
+
+  // Bind group caches with version/identity keys.
+  const sameKey = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
+  let g0 = null, g0Key = null, g0Rev = 0;
+  let g1Cull = null, g1CullKey = null, g1CullRev = 0;
+  let g1Direct = null, g1DirectKey = null;
+  let g1Roof = null, g1RoofKey = null;
+  let g2 = null, g2Key = null, g2Rev = 0;
+
+  // Frame 0 (and the first frame after resize) has no valid half-res AO yet (ao pass runs after opaque).
+  let aoReadyGen = -1;
+  let lastFrame = null;
+  let lastDraws = null;
+  let residentRoofs = [];
+
+  function bindGroup0(frame) {
+    materialTable.sync();
+    const tex = pools?.textures;
+    const arrays = tex?.arrays;
+    const sky = pools?.sky;
+    const ground = pools?.ground?.pages;
+    const s2a = arrays?.surf2kAlbedo?.view ?? fbViews.surf2d;
+    const s2n = arrays?.surf2kNra?.view ?? fbViews.surf2d;
+    const s1a = arrays?.surf1kAlbedo?.view ?? fbViews.surf2d;
+    const s1n = arrays?.surf1kNra?.view ?? fbViews.surf2d;
+    const clamp = sky?.sampler ?? clampSampler;
+    const trans = sky?.transmittance ?? fbViews.trans;
+    const skyView = sky?.skyView ?? fbViews.sky;
+    const aerial = sky?.aerial ?? fbViews.aerial;
+    const ortho = ground?.orthoPages?.view ?? fbViews.ortho;
+    const nearG = ground?.nearGroundPages?.view ?? fbViews.nearGround;
+    const texVer = tex?.version ?? 0;
+    const key = [frame.uniforms, texVer, s2a, s2n, s1a, s1n, clamp, trans, skyView, aerial, ortho, nearG];
+    if (g0 && sameKey(key, g0Key)) return g0;
+    g0Key = key;
+    g0Rev++;
+    g0 = device.createBindGroup({
+      label: 'vt:opaque:g0', layout: g0Layout,
+      entries: [
+        {binding: 0, resource: {buffer: frame.uniforms}},
+        {binding: 1, resource: s2a},
+        {binding: 2, resource: s2n},
+        {binding: 3, resource: s1a},
+        {binding: 4, resource: s1n},
+        {binding: 5, resource: {buffer: materialTable.buffer}},
+        {binding: 6, resource: repeatSampler},
+        {binding: 7, resource: clamp},
+        {binding: 8, resource: trans},
+        {binding: 9, resource: skyView},
+        {binding: 10, resource: aerial},
+        {binding: 11, resource: ortho},
+        {binding: 12, resource: nearG},
+      ],
+    });
+    return g0;
+  }
+
+  function makeGroup1(label, records, instances, visibleIds, origins, ownerBits, hiddenBuf) {
+    return device.createBindGroup({
+      label, layout: g1Layout,
+      entries: [
+        {binding: 0, resource: {buffer: records}},
+        {binding: 1, resource: {buffer: instances}},
+        {binding: 2, resource: {buffer: visibleIds}},
+        {binding: 3, resource: {buffer: origins}},
+        {binding: 4, resource: {buffer: ownerBits}},
+        {binding: 5, resource: {buffer: hiddenBuf}},
+      ],
+    });
+  }
+
+  function bindGroup1Cull(db, vis) {
+    const hiddenBuf = pools?.renderAssets?.hiddenFeatures?.buffer ?? fb.storage;
+    const ownerBuf = db.ownerBits ?? fb.storage;
+    const key = [db.records, db.instances, vis.visibleIds, db.origins, ownerBuf, hiddenBuf];
+    if (g1Cull && sameKey(key, g1CullKey)) return g1Cull;
+    g1CullKey = key;
+    g1CullRev++;
+    g1Cull = makeGroup1('vt:opaque:g1:cull', db.records, db.instances, vis.visibleIds, db.origins, ownerBuf, hiddenBuf);
+    return g1Cull;
+  }
+
+  function bindGroup1Direct(db) {
+    const hiddenBuf = pools?.renderAssets?.hiddenFeatures?.buffer ?? fb.storage;
+    const ownerBuf = db.ownerBits ?? fb.storage;
+    const visBuf = directBuf ?? fb.storage;
+    const key = [db.records, db.instances, visBuf, db.origins, ownerBuf, hiddenBuf];
+    if (g1Direct && sameKey(key, g1DirectKey)) return g1Direct;
+    g1DirectKey = key;
+    g1Direct = makeGroup1('vt:opaque:g1:direct', db.records, db.instances, visBuf, db.origins, ownerBuf, hiddenBuf);
+    return g1Direct;
+  }
+
+  function bindGroup1Roof(db) {
+    const hiddenBuf = pools?.renderAssets?.hiddenFeatures?.buffer ?? fb.storage;
+    const ownerBuf = db?.ownerBits ?? fb.storage;
+    const originsBuf = roofOriginsBuf ?? fb.storage;
+    const key = [originsBuf, ownerBuf, hiddenBuf];
+    if (g1Roof && sameKey(key, g1RoofKey)) return g1Roof;
+    g1RoofKey = key;
+    g1Roof = makeGroup1('vt:opaque:g1:roof', fb.storage, fb.storage, fb.storage, originsBuf, ownerBuf, hiddenBuf);
+    return g1Roof;
+  }
+
+  function bindGroup2(frame) {
+    const sh = frame.shadows;
+    const shView = sh?.view ?? fbViews.shadowDepth;
+    const shSamp = sh?.sampler ?? fb.shadowSampler;
+    const shUni = sh?.uniforms ?? fb.cascades;
+    const cb = pools?.lights?.clusterBuffers;
+    const lBuf = cb?.lights ?? fb.storage;
+    const cBuf = cb?.cells ?? fb.storage;
+    const iBuf = cb?.indices ?? fb.storage;
+    const aoView = aoReadyGen === targets.generation ? (targets.get('ao')?.view ?? fbViews.ao) : fbViews.ao;
+    const skyVis = pools?.renderAssets?.skyVisibility?.view ?? fbViews.skyVis;
+    const key = [shView, shSamp, shUni, lBuf, cBuf, iBuf, aoView, skyVis];
+    if (g2 && sameKey(key, g2Key)) return g2;
+    g2Key = key;
+    g2Rev++;
+    g2 = device.createBindGroup({
+      label: 'vt:opaque:g2', layout: g2Layout,
+      entries: [
+        {binding: 0, resource: shView},
+        {binding: 1, resource: shSamp},
+        {binding: 2, resource: {buffer: shUni}},
+        {binding: 3, resource: {buffer: lBuf}},
+        {binding: 4, resource: {buffer: cBuf}},
+        {binding: 5, resource: {buffer: iBuf}},
+        {binding: 6, resource: aoView},
+        {binding: 7, resource: skyVis},
+      ],
+    });
+    return g2;
+  }
+
+  function binCount(db, bin) {
+    return db?.binStart ? (db.binStart[bin + 1] - db.binStart[bin]) : 0;
+  }
+
+  function singleBankFor(format) {
+    const banks = pools?.geometry?.banks;
+    if (!banks) return null;
+    if (banks[format]?.length === 1 && banks.index?.length === 1) {
+      return {vBank: banks[format][0], iBank: banks.index[0]};
+    }
+    return null;
+  }
+
+  function canUseIndirect(db, vis) {
+    if (!vis || !vis.firstInstance || vis.recordCount !== db.recordCount) return false;
+    const hasVt = binCount(db, BIN.VT36_OPAQUE) > 0;
+    const hasVm = binCount(db, BIN.VM16_MASSING) > 0;
+    if (hasVt && !singleBankFor('VT36')) return false;
+    if (hasVm && !singleBankFor('VM16')) return false;
+    return true;
+  }
+
+  function drawIndirectBin(rp, region, bin, vis, grp0, grp1, grp2, keyTag) {
+    const slots = binSlots(region, bin, vis.recordCount, vis.binStart);
+    if (!slots.count) return 0;
+    const fmt = bin === BIN.VM16_MASSING ? 'VM16' : 'VT36';
+    const bank = singleBankFor(fmt);
+    if (!bank) return 0;
+    const pipe = bin === BIN.VM16_MASSING ? pipes.vm16 : pipes.vt36;
+    if (typeof device.createRenderBundleEncoder === 'function' && typeof vis.bundle === 'function') {
+      const b = vis.bundle({
+        region, bin, key: `${keyTag}:${bank.vBank.id}:${bank.iBank.id}`,
+        descriptor: {colorFormats: OPAQUE_FORMATS, depthStencilFormat: DEPTH.format},
+        setup(enc) {
+          enc.setPipeline(pipe);
+          enc.setBindGroup(0, grp0);
+          enc.setBindGroup(1, grp1);
+          enc.setBindGroup(2, grp2);
+          enc.setVertexBuffer(0, bank.vBank.buffer);
+          enc.setIndexBuffer(bank.iBank.buffer, INDEX_FORMAT);
+        },
+      });
+      rp.executeBundles([b]);
+    } else {
+      rp.setPipeline(pipe);
+      rp.setBindGroup(0, grp0);
+      rp.setBindGroup(1, grp1);
+      rp.setBindGroup(2, grp2);
+      rp.setVertexBuffer(0, bank.vBank.buffer);
+      rp.setIndexBuffer(bank.iBank.buffer, INDEX_FORMAT);
+      for (let s = 0; s < slots.count; s++) {
+        rp.drawIndexedIndirect(vis.indirect, (slots.first + s) * INDIRECT_ARGS_BYTES);
+      }
+    }
+    return slots.count;
+  }
+
+  // Direct draw fallback (multi-bank, no indirect-first-instance, or cull off).
+  function drawDirectBins(rp, db, grp0, grp1, grp2, stats) {
+    const draws = db.draws;
+    if (!draws?.length) return;
+    const dv = new DataView(db.recordsCpu);
+    for (const bin of [BIN.VT36_OPAQUE, BIN.VM16_MASSING]) {
+      const start = db.binStart[bin], end = db.binStart[bin + 1];
+      if (end <= start) continue;
+      rp.setPipeline(bin === BIN.VM16_MASSING ? pipes.vm16 : pipes.vt36);
+      rp.setBindGroup(0, grp0);
+      rp.setBindGroup(1, grp1);
+      rp.setBindGroup(2, grp2);
+      let lastV = null, lastI = null;
+      for (let i = start; i < end; i++) {
+        const entry = draws[i]?.entry;
+        if (!entry?.vertexBuffer || !entry?.indexBuffer) continue;
+        if (entry.vertexBuffer !== lastV) { rp.setVertexBuffer(0, entry.vertexBuffer); lastV = entry.vertexBuffer; }
+        if (entry.indexBuffer !== lastI) { rp.setIndexBuffer(entry.indexBuffer, INDEX_FORMAT); lastI = entry.indexBuffer; }
+        const firstIndex = dv.getUint32(i * 64 + 20, true);
+        const indexCount = dv.getUint32(i * 64 + 24, true);
+        const baseVertex = dv.getInt32(i * 64 + 28, true);
+        const instCount = dv.getUint32(i * 64 + 36, true);
+        if (!indexCount || !instCount) continue;
+        rp.drawIndexed(indexCount, instCount, firstIndex, baseVertex, directOffsets[i]);
+        if (stats) { stats.calls++; stats.triangles += Math.floor(indexCount / 3) * instCount; }
+      }
+    }
+  }
+
+  function drawResidentRoofs(rp, db, grp0, grp2, stats) {
+    if (!residentRoofs.length) return;
+    rp.setPipeline(pipes.roof);
+    rp.setBindGroup(0, grp0);
+    rp.setBindGroup(1, bindGroup1Roof(db));
+    rp.setBindGroup(2, grp2);
+    for (let i = 0; i < residentRoofs.length; i++) {
+      const leaf = residentRoofs[i];
+      if (!leaf.indexCount || !leaf.vertexBuffer || !leaf.indexBuffer) continue;
+      rp.setVertexBuffer(0, leaf.vertexBuffer);
+      rp.setIndexBuffer(leaf.indexBuffer, INDEX_FORMAT);
+      rp.drawIndexed(leaf.indexCount, 1, 0, 0, i);
+      if (stats) { stats.calls++; stats.triangles += Math.floor(leaf.indexCount / 3); }
+    }
+  }
+
+  // Shared per-view frustum-culled draw helper for shadows and river reflections.
+  function drawCulledView(rp, db, planes, {vtPipe, vmPipe, g0Group, g2Group, g3Group, skipGround = false, minWorldY = -Infinity, camY = 0, minRadius = 0}) {
+    const draws = db.draws;
+    if (!draws?.length || !db.recordsCpu || !db.originsCpu) return;
+    const dv = new DataView(db.recordsCpu);
+    const orig = db.originsCpu; // Float32Array [2*i] = current camera-relative xyz (8 floats per origin)
+    const g1 = bindGroup1Direct(db);
+    for (const bin of [BIN.VT36_OPAQUE, BIN.VM16_MASSING]) {
+      const start = db.binStart[bin], end = db.binStart[bin + 1];
+      if (end <= start) continue;
+      let bound = false, lastV = null, lastI = null;
+      for (let i = start; i < end; i++) {
+        if (skipGround && draws[i]?.slot === GROUND_SLOT) continue;
+        const entry = draws[i]?.entry;
+        if (!entry?.vertexBuffer || !entry?.indexBuffer) continue;
+        const off = i * 64;
+        const r = dv.getFloat32(off + 12, true);
+        if (r < minRadius) continue;
+        const oi = dv.getUint32(off + 16, true) * 8;
+        const cx = orig[oi] + dv.getFloat32(off, true);
+        const cy = orig[oi + 1] + dv.getFloat32(off + 4, true);
+        const cz = orig[oi + 2] + dv.getFloat32(off + 8, true);
+        if (cy + r < minWorldY - camY) continue;
+        if (!sphereInFrustum(planes, [cx, cy, cz], r)) continue;
+        const firstIndex = dv.getUint32(off + 20, true);
+        const indexCount = dv.getUint32(off + 24, true);
+        const baseVertex = dv.getInt32(off + 28, true);
+        const instCount = dv.getUint32(off + 36, true);
+        if (!indexCount || !instCount) continue;
+        if (!bound) {
+          rp.setPipeline(bin === BIN.VM16_MASSING ? vmPipe : vtPipe);
+          if (g0Group) rp.setBindGroup(0, g0Group);
+          rp.setBindGroup(1, g1);
+          if (g2Group) rp.setBindGroup(2, g2Group);
+          rp.setBindGroup(3, g3Group);
+          bound = true;
+        }
+        if (entry.vertexBuffer !== lastV) { rp.setVertexBuffer(0, entry.vertexBuffer); lastV = entry.vertexBuffer; }
+        if (entry.indexBuffer !== lastI) { rp.setIndexBuffer(entry.indexBuffer, INDEX_FORMAT); lastI = entry.indexBuffer; }
+        rp.drawIndexed(indexCount, instCount, firstIndex, baseVertex, directOffsets[i]);
+      }
+    }
+  }
+
+  let frameUseIndirect = false;
+  let frameBundleKey = '';
+  const planesBuf = new Float32Array(24);
+
+  return {
+    name: 'opaque',
+    budgetMs: {laptop: 3.25, rtx5090: 1.25},
+
+    resize() {
+      aoReadyGen = -1;
+      g2 = null;
+      g2Key = null;
+    },
+
+    prepare(frame) {
+      lastFrame = frame;
+      const db = frame.scene?.drawBuffers ?? scene.drawBuffers ?? null;
+      lastDraws = db;
+
+      // Keep directVisibleIds synchronized for shadow casters, river reflections, and direct fallback.
+      if (db && db.recordCount > 0 && db.recordsCpu && db.generation !== directGen) {
+        const res = packDirectPairs(db.recordCount, db.recordsCpu, directPairs, db.binStart);
+        ensureDirectVisible(res.pairCount);
+        if (res.pairs !== directPairs) directPairs.set(res.pairs.subarray(0, res.pairCount * 2));
+        directOffsets = res.offsets;
+        if (res.pairCount > 0) device.queue.writeBuffer(directBuf, 0, directPairs, 0, res.pairCount * 2);
+        directGen = db.generation;
+        g1Direct = null;
+      }
+
+      // Prepare resident Pastatai_3D roof leaf origins (camera-relative current & previous in float64 -> float32).
+      residentRoofs = pools?.renderAssets?.roofs?.getResidentLeaves?.() ?? [];
+      if (residentRoofs.length && frame.camera) {
+        ensureRoofOrigins(residentRoofs.length);
+        const pos = frame.camera.position;
+        const prev = frame.camera.prevPosition ?? pos;
+        for (let i = 0; i < residentRoofs.length; i++) {
+          const o = residentRoofs[i].origin;
+          const b = i * 8;
+          roofOriginsData[b] = o[0] - pos[0];
+          roofOriginsData[b + 1] = o[1] - pos[1];
+          roofOriginsData[b + 2] = o[2] - pos[2];
+          roofOriginsData[b + 3] = 0;
+          roofOriginsData[b + 4] = o[0] - prev[0];
+          roofOriginsData[b + 5] = o[1] - prev[1];
+          roofOriginsData[b + 6] = o[2] - prev[2];
+          roofOriginsData[b + 7] = 0;
+        }
+        device.queue.writeBuffer(roofOriginsBuf, 0, roofOriginsData, 0, residentRoofs.length * 8);
+      }
+    },
+
+    encode(encoder, frame) {
+      const db = lastDraws;
+      const hasOpaque = db && (binCount(db, BIN.VT36_OPAQUE) > 0 || binCount(db, BIN.VM16_MASSING) > 0);
+      if (!hasOpaque && !residentRoofs.length) return;
+      if (!frame.uniforms) return;
+
+      const grp0 = bindGroup0(frame);
+      const grp2 = bindGroup2(frame);
+      const vis = frame.scene?.visibility ?? scene.visibility ?? null;
+      frameUseIndirect = Boolean(hasOpaque && canUseIndirect(db, vis));
+
+      const rp = encoder.beginRenderPass({
+        label: 'vt:opaque',
+        colorAttachments: [frame.attach('hdr'), frame.attach('motion'), frame.attach('normal')],
+        depthStencilAttachment: frame.attach('depth'),
+      });
+
+      if (hasOpaque) {
+        if (frameUseIndirect) {
+          const grp1 = bindGroup1Cull(db, vis);
+          frameBundleKey = `${g0Rev}:${g1CullRev}:${g2Rev}`;
+          const c0 = drawIndirectBin(rp, 'early', BIN.VT36_OPAQUE, vis, grp0, grp1, grp2, frameBundleKey);
+          const c1 = drawIndirectBin(rp, 'early', BIN.VM16_MASSING, vis, grp0, grp1, grp2, frameBundleKey);
+          frame.stats.calls += c0 + c1;
+        } else {
+          drawDirectBins(rp, db, grp0, bindGroup1Direct(db), grp2, frame.stats);
+        }
+      }
+
+      drawResidentRoofs(rp, db, grp0, grp2, frame.stats);
+      rp.end();
+
+      // The AO pass runs later in this same frame, so starting next frame targets.get('ao') holds valid GTAO.
+      aoReadyGen = targets.generation;
+    },
+
+    encodeLate(encoder, frame) {
+      if (!frameUseIndirect || frame.historyReset || !(frame.index > 0) || !frame.wrote?.has('depth')) return;
+      const db = lastDraws;
+      const vis = frame.scene?.visibility ?? scene.visibility ?? null;
+      if (!db || !vis || !canUseIndirect(db, vis)) return;
+
+      const grp0 = bindGroup0(frame);
+      const grp1 = bindGroup1Cull(db, vis);
+      const grp2 = bindGroup2(frame);
+      const key = `${g0Rev}:${g1CullRev}:${g2Rev}`;
+
+      const rp = encoder.beginRenderPass({
+        label: 'vt:opaque:late',
+        colorAttachments: [frame.attach('hdr'), frame.attach('motion'), frame.attach('normal')],
+        depthStencilAttachment: frame.attach('depth'),
+      });
+      drawIndirectBin(rp, 'late', BIN.VT36_OPAQUE, vis, grp0, grp1, grp2, key);
+      drawIndirectBin(rp, 'late', BIN.VM16_MASSING, vis, grp0, grp1, grp2, key);
+      rp.end();
+    },
+
+    /** Per-cascade frustum-culled static shadow caster (called by passes/shadows.js). */
+    encodeShadow(rp, cascade, viewProj, info = {}) {
+      const db = lastDraws;
+      const cam = lastFrame?.camera;
+      if (!cam || !viewProj || cascade < 0 || cascade >= 3) return;
+      const sun = info.sunDir ?? [0, 1, 0];
+      const inset = (info.texel ?? 0) * SHADOW.normalInsetTexels;
+      packOpaqueAux(viewProj, [sun[0], sun[1], sun[2], inset], [SHADOW.casterPushMetres, cam.position[0], cam.position[2], 0], auxData);
+      device.queue.writeBuffer(auxBuf, cascade * AUX_STRIDE, auxData);
+      frustumPlanes(viewProj, planesBuf);
+
+      if (db && db.recordCount > 0) {
+        drawCulledView(rp, db, planesBuf, {
+          vtPipe: pipes.shadowVt36, vmPipe: pipes.shadowVm16,
+          g0Group: emptyGroup, g2Group: emptyGroup, g3Group: auxGroups[cascade],
+          skipGround: true, minRadius: cascade >= 2 ? 2.0 : 0,
+        });
+      }
+
+      if (residentRoofs.length) {
+        let bound = false;
+        for (let i = 0; i < residentRoofs.length; i++) {
+          const leaf = residentRoofs[i];
+          if (!leaf.indexCount || !leaf.vertexBuffer || !leaf.indexBuffer) continue;
+          const rel = [leaf.origin[0] - cam.position[0], leaf.origin[1] - cam.position[1], leaf.origin[2] - cam.position[2]];
+          if (!sphereInFrustum(planesBuf, rel, leaf.radius || 360)) continue;
+          if (!bound) {
+            rp.setPipeline(pipes.shadowRoof);
+            rp.setBindGroup(0, emptyGroup);
+            rp.setBindGroup(1, bindGroup1Roof(db));
+            rp.setBindGroup(2, emptyGroup);
+            rp.setBindGroup(3, auxGroups[cascade]);
+            bound = true;
+          }
+          rp.setVertexBuffer(0, leaf.vertexBuffer);
+          rp.setIndexBuffer(leaf.indexBuffer, INDEX_FORMAT);
+          rp.drawIndexed(leaf.indexCount, 1, 0, 0, i);
+        }
+      }
+    },
+
+    /** River mirror reflection hook (called by passes/water.js). */
+    encodeReflection(rp, info) {
+      const db = lastDraws;
+      const frame = lastFrame;
+      const cam = frame?.camera;
+      if (!db || !db.recordCount || !cam || !frame?.uniforms || !info?.viewProj) return;
+      packOpaqueAux(info.viewProj, [info.planeY ?? 0, cam.position[1], 0, 0], [cam.position[0], cam.position[2], 0, 0], auxData);
+      device.queue.writeBuffer(auxBuf, 3 * AUX_STRIDE, auxData);
+      frustumPlanes(info.viewProj, planesBuf);
+      drawCulledView(rp, db, planesBuf, {
+        vtPipe: pipes.reflectVt36, vmPipe: pipes.reflectVm16,
+        g0Group: bindGroup0(frame), g2Group: emptyGroup, g3Group: auxGroups[3],
+        skipGround: false, minWorldY: (info.planeY ?? -Infinity) - 2, camY: cam.position[1],
+      });
+    },
+
+    dispose() {
+      materialTable.dispose?.();
+      untrack('materials/table', MATERIAL_TABLE_BYTES);
+      auxBuf.destroy?.();
+      untrack('drawlists/opaque-aux', AUX_STRIDE * AUX_SLOTS);
+      if (directBuf) { directBuf.destroy?.(); untrack('drawlists/opaque-visible', directBytes); directBuf = null; }
+      if (roofOriginsBuf) { roofOriginsBuf.destroy?.(); untrack('drawlists/opaque-roof-origins', roofOriginsBytes); roofOriginsBuf = null; }
+      for (const r of Object.values(fb)) r.destroy?.();
+      g0 = g1Cull = g1Direct = g1Roof = g2 = null;
+    },
+  };
 }
