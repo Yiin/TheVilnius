@@ -19,7 +19,7 @@
 //
 // Casters. Every pass with encodeShadow(pass, cascade, viewProj, info) is a caster (frame.casters). Passes
 // with `shadowDynamic: true` (transit, wind-blown foliage) redraw every frame into cascades 0-1 on top of a
-// copy of the static cache; the far cascade never re-renders for them. info = {cascade, mode: 'static' |
+// copy of the static cache; the far cascade never re-renders for them. info = {cascade, cull: {planes, sphere} (cascadeCull), mode: 'static' |
 // 'dynamic', viewProj, pipelines: {vt36, vm16}, sunDir, texel}. The pass has already set groups 0, 2, 3; the
 // caster sets one of the pipelines, group 1 (contract scene layout) and its buffers (see shaders/shadow.wgsl).
 //
@@ -146,6 +146,26 @@ export function texelOf(m, rel, size = SHADOW.size) {
   const y = m[1] * rel[0] + m[5] * rel[1] + m[9] * rel[2] + m[13];
   const z = m[2] * rel[0] + m[6] * rel[1] + m[10] * rel[2] + m[14];
   return [(x * 0.5 + 0.5) * size, (0.5 - y * 0.5) * size, z];
+}
+
+/**
+ * Culling data of a cascade for casters (opaque.js culls its shadow draws with it). Everything is camera-relative
+ * like the caster matrix. planes: 6 x [nx, ny, nz, d], unit normals pointing into the box, a point p is inside
+ * when dot(n, p) + d >= 0 for all six (left, right, bottom, top, sun-far, sun-near). sphere: [x, y, z, radius]
+ * bounding the whole box, the cheap first test. `m` is the cascade's column-major matrix from cascadeMatrix().
+ */
+export function cascadeCull(p, m, cameraPosition) {
+  const row = (r) => [m[r], m[4 + r], m[8 + r], m[12 + r]];
+  const [r0, r1, r2, r3] = [row(0), row(1), row(2), row(3)];
+  const add = (a, b, k) => a.map((x, i) => x + k * b[i]);
+  const planes = [add(r3, r0, 1), add(r3, r0, -1), add(r3, r1, 1), add(r3, r1, -1), add(r3, r2, -1), r2].map((q) => {
+    const len = Math.hypot(q[0], q[1], q[2]) || 1;
+    return q.map((x) => x / len);
+  });
+  const {u, v, w} = p.basis;
+  const mid = (p.wMin + p.wMax) / 2;
+  const centre = [0, 1, 2].map((k) => p.u * u[k] + p.v * v[k] + mid * w[k] - cameraPosition[k]);
+  return {planes, sphere: [...centre, Math.hypot(p.half * Math.SQRT2, (p.wMax - p.wMin) / 2)]};
 }
 
 /** Pack the Cascades uniform (common.wgsl, 224 B): 3 viewProj, splits (w 0), texelSize (w 0). */
@@ -311,9 +331,13 @@ async function build(ctx) {
     return pass;
   }
 
+  let lastCameraPosition = [0, 0, 0];
+
   function cast(pass, casters, i, mode) {
+    const cameraPosition = lastCameraPosition;
     const p = plan.placements[i];
-    const info = {cascade: i, mode, viewProj: matrices[i], pipelines, sunDir: p.basis.w, texel: p.texel};
+    const info = {cascade: i, mode, viewProj: matrices[i], pipelines, sunDir: p.basis.w, texel: p.texel,
+      cull: cascadeCull(p, matrices[i], cameraPosition)};
     for (const caster of casters) {
       pass.setBindGroup(3, casterGroups[i]);
       caster.encodeShadow(pass, i, matrices[i], info);
@@ -335,6 +359,7 @@ async function build(ctx) {
       staticCasters = casters.filter((c) => !c.shadowDynamic);
       dynamicCasters = casters.filter((c) => c.shadowDynamic);
       const residency = pools?.geometry?.stats?.().resident;
+      lastCameraPosition = frame.camera.position;
       plan = schedule.update({camera: frame.camera, sun: frame.scene?.sun, residency, frameIndex: frame.index});
       published.active = plan.active;
       frame.shadows = published;

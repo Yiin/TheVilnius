@@ -8,7 +8,7 @@ import {readFile} from 'node:fs/promises';
 import {STRUCTS} from '../src/webgpu/engine/contract.js';
 import {MODULE_ORDER, createShaderLib} from '../src/webgpu/engine/shader-lib.js';
 import {
-  CASCADES_BYTES, SHADOW, angleDeg, cascadeMatrix, cascadeSphere, createPass, createShadowSchedule, lightBasis,
+  CASCADES_BYTES, SHADOW, angleDeg, cascadeCull, cascadeMatrix, cascadeSphere, createPass, createShadowSchedule, lightBasis,
   packCascades, placeCascade, practicalSplits, rangeScale, sliceSphere, texelOf,
 } from '../src/webgpu/passes/shadows.js';
 
@@ -246,4 +246,32 @@ test('shadow WGSL: sample keeps its stub contract, caster shader has both vertex
   await lib.load([...MODULE_ORDER, 'shadow']);
   const composed = lib.compose({name: 'shadow'}, {include: ['common']});
   assert.deepEqual(composed.modules, ['common', 'shadow']);
+});
+
+test('caster shader reads visibleIds as (record, instance) pairs', async () => {
+  const caster = await readShader('shadow');
+  assert.match(caster, /visibleIds\[2u \* ii \+ 1u\]/);
+  assert.match(caster, /drawRecords\[visibleIds\[2u \* ii\]\]/);
+  assert.doesNotMatch(caster, /instances\[visibleIds\[ii\]\]/);
+  assert.equal((caster.match(/casterInstance\(ii\)/g) ?? []).length, 2);
+});
+
+test('cascadeCull: points in the box pass all planes, points outside fail one, sphere bounds the box', () => {
+  const cam = camera([100, 50, -20]);
+  const p = placeCascade(cascadeSphere(cam, 0, 108), lightBasis(SUN.dir), {slack: 0.1});
+  const m = cascadeMatrix(p, cam.position);
+  const {planes, sphere} = cascadeCull(p, m, cam.position);
+  assert.equal(planes.length, 6);
+  for (const q of planes) assert.ok(Math.abs(Math.hypot(q[0], q[1], q[2]) - 1) < 1e-5);
+  const inside = (rel) => planes.every((q) => q[0] * rel[0] + q[1] * rel[1] + q[2] * rel[2] + q[3] >= -1e-3);
+  const w = p.basis.w, u = p.basis.u;
+  const rel = (du, dw) => [0, 1, 2].map((k) => p.u * u[k] + p.v * p.basis.v[k] + (p.wMin + dw) * w[k] + du * u[k] - cam.position[k]);
+  assert.ok(inside(rel(0, p.half)), 'centre');
+  assert.ok(!inside(rel(p.half * 1.1, p.half)), 'beside the box');
+  assert.ok(!inside(rel(0, -1)), 'behind the near plane');
+  assert.ok(!inside(rel(0, p.wMax - p.wMin + 1)), 'past the far plane');
+  for (const dw of [0, p.wMax - p.wMin]) for (const du of [-p.half, p.half]) {
+    const c = rel(du, dw);
+    assert.ok(Math.hypot(c[0] - sphere[0], c[1] - sphere[1], c[2] - sphere[2]) <= sphere[3] + 1e-6);
+  }
 });
