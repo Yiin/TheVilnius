@@ -393,8 +393,12 @@ test('shader-lib composes modules in contract order, once each, with a Surface f
   const entry = '@fragment fn fs() -> @location(0) vec4f { return vec4f(sunShadow(vec3f(0.0), vec3f(0.0, 1.0, 0.0), 1.0)); }';
   const composed = lib.compose(entry);
   const order = [...composed.code.matchAll(/^\/\/ @module (\S+)$/gm)].map((m) => m[1]);
-  assert.deepEqual(order, ['common', 'surface-fallback', 'sky-sample', 'shadow-sample', 'cluster-sample', 'ao-sample', 'ground', 'entry']);
+  const expected = [...SHADER_MODULE_ORDER.filter((n) => lib.source(n) !== null), 'entry'];
+  if (!lib.source('material')) expected.splice(1, 0, 'surface-fallback');
+  assert.deepEqual(order, expected);
   assert.deepEqual(composed.modules, order);
+  const fallback = lib.compose(entry, {include: ['common', 'sky-sample', 'shadow-sample', 'cluster-sample', 'ao-sample']});
+  assert.deepEqual(fallback.modules, ['common', 'surface-fallback', 'sky-sample', 'shadow-sample', 'cluster-sample', 'ao-sample', 'entry']);
   const fns = [...stripComments(composed.code).matchAll(/\bfn\s+(\w+)/g)].map((m) => m[1]);
   assert.equal(new Set(fns).size, fns.length, 'no function defined twice');
   for (const sig of Object.values(SAMPLE_FUNCTIONS).flat()) assert.ok(signatures(composed.code).includes(sig), sig);
