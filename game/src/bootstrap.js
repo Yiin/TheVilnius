@@ -34,7 +34,12 @@ async function startWebGPU() {
   presenter = createPresenter({
     canvas, engine, limits: device.limits,
     // 1x1 WebGL renderer for impostor bakes, read-backs and any member the facade does not handle.
-    helper: () => new RealRenderer({canvas: document.createElement('canvas'), antialias: false}),
+    // A lost helper context drops its in-flight read-backs (the impostor bake), so loading would hang: fall back.
+    helper: () => {
+      const helperCanvas = document.createElement('canvas');
+      helperCanvas.addEventListener('webglcontextlost', () => presenter.fail('helper WebGL context lost'));
+      return new RealRenderer({canvas: helperCanvas, antialias: false});
+    },
     onFail: reason => fallBack(reason, env),
     onFirstFrame: () => { window.__vtBackend.presented = true; },
   });
