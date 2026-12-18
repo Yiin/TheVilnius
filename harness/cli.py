@@ -556,9 +556,15 @@ def main():
     add_bundle_parser(commands)
     from .transit_lanes import add_parser as add_transit_lanes
     add_transit_lanes(commands)
+    from .render_assets import add_parser as add_render_assets
+    add_render_assets(commands)
     args = parser.parse_args()
     try:
-        if args.command in {"bench", "shots", "shots-compare", "camera-path"}:
+        if args.command == "render-assets":
+            from .render_assets import command as render_assets_command
+            if status := render_assets_command(args):
+                parser.exit(status)
+        elif args.command in {"bench", "shots", "shots-compare", "camera-path"}:
             from .bench import dispatch
             if status := dispatch(args):
                 parser.exit(status)
