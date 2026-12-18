@@ -72,10 +72,15 @@ export function counterStats(words) {
     tileOverflow: words[3], culledIn: words[4]};
 }
 
-export async function createPass(ctx) {
-  const {device, pools, profiler, shaders} = ctx;
-  const lights = pools?.lights;
-  if (!device || !shaders || typeof lights?.sync !== 'function') return null;
+/** null (feature off) without a compute-capable device, shaders or the lights pool; else a Promise of the pass. */
+export function createPass(ctx) {
+  const lights = ctx?.pools?.lights;
+  if (typeof ctx?.device?.createComputePipeline !== 'function' || !ctx.shaders || typeof lights?.sync !== 'function') return null;
+  return build(ctx, lights);
+}
+
+async function build(ctx, lights) {
+  const {device, profiler, shaders} = ctx;
   await shaders.load(['clusters']);
   const composed = shaders.compose({name: 'clusters'}, {include: ['common']});
   const module = shaders.createModule(device, 'vt:clusters', composed);
