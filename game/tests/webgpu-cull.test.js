@@ -158,6 +158,15 @@ test('cull.wgsl counters, flags and params match the JS mirror', async () => {
   for (const ep of ['hizFromDepth', 'hizReduce']) assert.match(hiz, new RegExp(`@compute @workgroup_size\\(8, 8\\)\\s*fn ${ep}\\(`));
 });
 
+// Tint rejects a module-scope name declared twice; cull.wgsl is composed after common.wgsl (Chrome caught visibleIds).
+test('cull.wgsl declares no module-scope name that common.wgsl already declares', async () => {
+  const names = (src) => new Set([...stripComments(src).matchAll(/^(?:@[^\n]*?\s)?(?:var(?:<[^>]*>)?|const|override|fn|struct|alias)\s+([A-Za-z_]\w*)/gm)].map((m) => m[1]));
+  const common = names(await readShader('common'));
+  const clash = [...names(await readShader('cull'))].filter((n) => common.has(n));
+  assert.deepEqual(clash, []);
+  assert.ok(common.has('visibleIds') && common.has('drawRecords'), 'the scan finds common.wgsl bindings');
+});
+
 test('packParams writes matrices, planes, bins and counts at the WGSL offsets', () => {
   const cam = camera();
   const buf = packParams(cam, {recordCount: 16, binStart: [0, 4, 10, 10, 12, 15, 16], pairCap: 40, width: 1920, height: 1080, mips: 10, hiz: true});

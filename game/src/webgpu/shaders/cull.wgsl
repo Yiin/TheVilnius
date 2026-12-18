@@ -14,7 +14,8 @@
 //   args        DrawIndexedIndirectArgs, 3 regions of recordCount slots: early | late | shadow. Records are sorted by
 //               bin, so bin b owns slots binStart[b] .. binStart[b + 1] of each region. Survivors are compacted
 //               to the front of their bin; the tail keeps the cleared zeros (instanceCount 0, a no-op draw).
-//   visibleIds  pairs (record id, instance id or NO_INSTANCE). Camera pairs 0 .. cap, shadow pairs cap .. 2 cap.
+//   visibleOut  pairs (record id, instance id or NO_INSTANCE). Camera pairs 0 .. cap, shadow pairs cap .. 2 cap.
+//               Draw passes read this buffer as common.wgsl visibleIds (group 1 binding 2).
 //               A draw's firstInstance is its first pair, so the vertex stage reads pair instance_index.
 //   counters    CNT_* words below; passes/cull.js copies them to a readback ring for the profiler.
 //
@@ -62,7 +63,7 @@ const REGION_SHADOW : u32 = 2u;
 @group(3) @binding(0) var<uniform> cull : CullParams;
 @group(3) @binding(1) var hiz : texture_2d<f32>;
 @group(3) @binding(2) var<storage, read_write> args : array<DrawIndexedIndirectArgs>;
-@group(3) @binding(3) var<storage, read_write> visibleIds : array<u32>;
+@group(3) @binding(3) var<storage, read_write> visibleOut : array<u32>;
 @group(3) @binding(4) var<storage, read_write> candidates : array<u32>;
 @group(3) @binding(5) var<storage, read_write> counters : array<atomic<u32>, COUNTER_WORDS>;
 
@@ -141,8 +142,8 @@ fn emit(id : u32, rec : DrawRecord, region : u32) -> bool {
   // when foliage or transit records carry thousands of instances.
   for (var j = 0u; j < n; j++) {
     let p = 2u * (pairBase + j);
-    visibleIds[p] = id;
-    visibleIds[p + 1u] = select(rec.firstInst + j, NO_INSTANCE, rec.firstInst == NO_INSTANCE);
+    visibleOut[p] = id;
+    visibleOut[p + 1u] = select(rec.firstInst + j, NO_INSTANCE, rec.firstInst == NO_INSTANCE);
   }
   args[region * cull.counts.x + binStart(rec.bin) + k] =
     DrawIndexedIndirectArgs(rec.indexCount, n, rec.firstIndex, rec.baseVertex, pairBase);
