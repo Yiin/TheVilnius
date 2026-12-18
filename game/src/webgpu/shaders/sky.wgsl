@@ -254,9 +254,11 @@ fn march(ro: vec3f, rd: vec3f, t0: f32, t1: f32, steps: f32, moonIsotropic: bool
 }
 
 // Warm urban light pollution: sodium and 3000 K LED light scattered back down, strongest at the horizon.
+// Below the horizon it fades the same way, dimmer: the lit haze over the city seen from above.
 fn cityGlow(elevation: f32) -> vec3f {
-  let e = max(elevation, 0.0);
-  return sky.glow.rgb * sky.params.z * (0.8 * exp(-e / 0.07) + 0.2 * exp(-e / 0.45));
+  let e = abs(elevation);
+  let below = select(1.0, 0.35, elevation < 0.0);
+  return sky.glow.rgb * sky.params.z * below * (0.8 * exp(-e / 0.07) + 0.2 * exp(-e / 0.45));
 }
 
 // ---------------------------------------------------------------------------------------------------
