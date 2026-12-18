@@ -1,0 +1,241 @@
+{
+  "version": 1,
+  "kind": "tree-crowns",
+  "source": {
+    "name": "Vilnius municipal measured tree crowns (Medziu_lajos, layer 1 Lajos)",
+    "url": "https://opencity.idvilnius.lt/gis/rest/services/Aplinka/Medziu_lajos/MapServer/1",
+    "license": "© Vilnius City Municipality and ID Vilnius. Public query service. Licence text not on the service; the city portal grants CC BY 4.0 to portal datasets.",
+    "page_size": 2000,
+    "fields": [
+      "OBJECTID",
+      "RUSIS",
+      "Lajos_aukstis",
+      "SHAPE_Area",
+      "BUKLE",
+      "SVARBUS",
+      "YRA",
+      "INV_globalid",
+      "Pagrindo_altitude"
+    ],
+    "geometry_precision": 7
+  },
+  "districts_url": "https://opencity.idvilnius.lt/gis/rest/services/Miesto_valdymas/Seniunijos_public/MapServer/1/query?where=1%3D1&outFields=SENIUNIJA&outSR=4326&f=geojson",
+  "grid": {
+    "origin": [
+      25.255,
+      54.7
+    ],
+    "chunk_size_m": 2000,
+    "cull_cell_m": 125,
+    "frame": "metres from origin, x east, z south; chunk column = floor(x / 2000), row = floor(z / 2000); same formula as city_massing.city_frame_of",
+    "bbox": [
+      25.0,
+      54.55,
+      25.52,
+      54.87
+    ]
+  },
+  "limits": {
+    "height_step_m": 0.25,
+    "radius_step_m": 0.1,
+    "default_height_m": 6.0
+  },
+  "archetypes": {
+    "0": "broadleaf-other",
+    "1": "pine",
+    "2": "spruce",
+    "3": "birch",
+    "4": "linden",
+    "5": "oak",
+    "6": "maple",
+    "7": "willow",
+    "8": "poplar",
+    "9": "fruit",
+    "10": "conifer-other",
+    "11": "shrub"
+  },
+  "fallback_archetype": 0,
+  "species": {
+    "1": [
+      207,
+      9,
+      85,
+      86,
+      107
+    ],
+    "2": [
+      206,
+      8,
+      10,
+      118,
+      119,
+      120
+    ],
+    "3": [
+      202,
+      2,
+      27,
+      106
+    ],
+    "4": [
+      201,
+      1,
+      80,
+      99,
+      114,
+      115,
+      116
+    ],
+    "5": [
+      205,
+      11,
+      24,
+      117,
+      170
+    ],
+    "6": [
+      203,
+      3,
+      4,
+      89,
+      90,
+      91,
+      92,
+      93,
+      169
+    ],
+    "7": [
+      209,
+      12,
+      33,
+      34,
+      35,
+      36,
+      108,
+      125,
+      126,
+      144
+    ],
+    "8": [
+      208,
+      13,
+      14,
+      15,
+      20,
+      121,
+      122,
+      123,
+      124
+    ],
+    "9": [
+      190,
+      105,
+      23,
+      41,
+      188,
+      42,
+      172,
+      71,
+      46,
+      140,
+      189,
+      112,
+      191,
+      174
+    ],
+    "10": [
+      212,
+      87,
+      88,
+      219,
+      55,
+      56,
+      220,
+      28,
+      139,
+      29,
+      30,
+      103,
+      153,
+      221,
+      26,
+      83
+    ],
+    "11": [
+      199,
+      22,
+      21,
+      65,
+      66,
+      67,
+      69,
+      63,
+      43,
+      44,
+      45,
+      59,
+      31,
+      100,
+      135,
+      136,
+      137,
+      101,
+      72,
+      60,
+      138,
+      48,
+      49,
+      74,
+      75,
+      192,
+      134,
+      129,
+      81,
+      54,
+      25,
+      70,
+      50,
+      52,
+      47,
+      109,
+      110,
+      141,
+      142,
+      143,
+      145,
+      147,
+      150,
+      151,
+      152,
+      154,
+      155,
+      156,
+      157,
+      158,
+      160,
+      161,
+      162,
+      163,
+      165,
+      166,
+      168,
+      173,
+      175
+    ]
+  },
+  "skip_species": [
+    200,
+    6
+  ],
+  "skip_condition": [
+    4,
+    5
+  ],
+  "protected_svarbus": [
+    1,
+    9,
+    10,
+    11,
+    21
+  ]
+}
