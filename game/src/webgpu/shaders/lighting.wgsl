@@ -130,10 +130,13 @@ fn shadeAmbient(s: Surface, v: vec3f, ao: f32) -> vec3f {
 
   let skyIrr = skyAmbient(n) * skyScale;
 
-  // Warm sunlit urban ground bounce (supplements skyAmbient's nadir tap; zero at night).
-  let sunUp = max(frame.sunDir.y, 0.0);
-  let bounceIrr = frame.sunColor.rgb * (frame.sunDir.w * sunUp * 0.10 * (0.5 - 0.5 * n.y))
-    * vec3f(1.08, 0.98, 0.86);
+  // Warm sunlit urban ground & Baroque courtyard bounce (stays active through golden hour, zero at night).
+  let sunVis = smoothstep(0.0, 0.22, frame.sunDir.y);
+  let golden = smoothstep(0.45, 0.06, frame.sunDir.y) * sunVis;
+  let bounceBase = frame.sunColor.rgb * (frame.sunDir.w * sunVis);
+  let groundBounce = bounceBase * (0.11 * (0.55 - 0.45 * n.y)) * vec3f(1.12, 0.97, 0.80);
+  let canyonBounce = bounceBase * (0.045 + 0.045 * golden) * (0.55 + 0.45 * (1.0 - abs(n.y))) * vec3f(1.22, 0.92, 0.68);
+  let bounceIrr = groundBounce + canyonBounce;
 
   // Fdez-Aguera 2019 multi-scatter energy-conserving IBL split.
   let dfg = ltEnvBrdfApprox(nv, s.roughness);
@@ -146,8 +149,9 @@ fn shadeAmbient(s: Surface, v: vec3f, ao: f32) -> vec3f {
   let specWeight = fssEss + fms * ems;
   let kd = (1.0 - s.metallic) * saturate(vec3f(1.0) - specWeight);
 
-  // Subtle albedo-tinted multi-bounce diffuse AO so sunlit plaster crevices stay warm.
-  let diffAo = mix(vec3f(ao), pow(vec3f(max(ao, 1e-4)), vec3f(1.0) - 0.45 * s.albedo), 0.35);
+  // Albedo-tinted multi-bounce diffuse AO with soft floor so shaded courtyards and dark crevices keep readable depth.
+  let softAo = mix(0.18, 1.0, ao);
+  let diffAo = mix(vec3f(softAo), pow(vec3f(max(softAo, 1e-4)), vec3f(1.0) - 0.55 * s.albedo), 0.5);
   let diffuse = s.albedo * kd * ((skyIrr + bounceIrr) * LT_INV_PI) * diffAo;
 
   // Sharp sky-view reflection for low roughness, smoothly blending to hemispherical sky irradiance for rough surfaces.
@@ -187,7 +191,10 @@ fn shadeSurface(s: Surface, posCam: vec3f, frag: vec4f) -> vec3f {
     if (dot(n, l) > 0.0 && nlGeom > -0.1) {
       let depthVS = (frame.viewProj * vec4f(posCam, 1.0)).w;
       let vis = sunShadow(posCam, ng, depthVS) * smoothstep(-0.08, 0.05, nlGeom);
-      color += shadeDirect(s, l, v, frame.sunColor.rgb * (sunLum * vis));
+      // Enrich low-angle golden-hour sunlight on terracotta roofs and Baroque plaster (neutral at high noon).
+      let golden = smoothstep(0.42, 0.05, l.y) * smoothstep(-0.02, 0.06, l.y);
+      let sunTint = mix(vec3f(1.0), vec3f(1.15, 0.99, 0.82), golden);
+      color += shadeDirect(s, l, v, frame.sunColor.rgb * sunTint * (sunLum * vis));
     }
   }
 

@@ -7,7 +7,7 @@ import {createCamera} from '../src/webgpu/engine/camera.js';
 import {vram} from '../src/webgpu/engine/device.js';
 import {directionFrom} from '../src/webgpu/passes/sky.js';
 import {
-  createPass, isWaterDraw, mipCount, mirrorCamera, mirrorSize, packParams, reflectY, selectPlane, visibleWater,
+  createPass, isWaterDraw, mipCount, mirrorCamera, mirrorSize, packParams, reflectY, screenBox, selectPlane, visibleWater,
   waterBytes, MIRROR_MIPS, VRAM, WATER_DRAW_BYTES, WATER_PARAMS_BYTES,
 } from '../src/webgpu/passes/water.js';
 
@@ -116,6 +116,18 @@ test('visible water: draws behind the camera are skipped, flow and weight come f
   assert.deepEqual(list[0].flow, [-1, 0, 0.6], 'flow along the long side');
   assert.ok(box[0] < box[2] && box[1] < box[3]);
   assert.deepEqual(visibleWater([behind], cam).list, []);
+  // A long river extending behind the camera still clips tightly to the lower part of the screen (no full-screen mirror).
+  const spanning = river(800, 110, 0, 92, -40);
+  const spanBox = visibleWater([spanning], cam).box;
+  assert.ok(spanBox && spanBox[1] > 0.25 && spanBox[3] <= 1, `clipped spanning river box: ${spanBox}`);
+  assert.deepEqual(screenBox([[0, -10, -20], [0, -10, 5]], cam.viewProjNoJitter), [0, 0, 1, 1], 'non-AABB fallback kept');
+});
+
+test('water.wgsl restricts foam to steep banks/piers via bedSlope and darkens Baltic river absorption', async () => {
+  const wgsl = await readShader('water');
+  assert.match(wgsl, /let bedSlope\b/);
+  assert.match(wgsl, /let steepBank\s*=\s*smoothstep\(/);
+  assert.match(wgsl, /foamBand\s*=[\s\S]*steepBank/);
 });
 
 test('WaterParams packs 9 vec4 + 2 mat4 into 256 B in water.wgsl order', async () => {

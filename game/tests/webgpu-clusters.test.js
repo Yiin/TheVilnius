@@ -465,4 +465,7 @@ test('vehicle headlight spotlights pack 6-bit forward yaw inside Light.packed an
     assert.match(wgsl, /LIGHT_FLAG_VEHICLE \| LIGHT_FLAG_SPOT/);
     assert.match(wgsl, /smoothstep\(0\.70, 0\.95/);
   }
+  const sample = stripComments(await readShader('cluster-sample'));
+  assert.match(sample, /coreD2/);
+  assert.match(sample, /min\(ndf \* vis,/);
 });

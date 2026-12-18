@@ -25,11 +25,11 @@ const WATER_R_GROUND = 6360.0;
 const WATER_R_TOP = 6460.0;
 const WATER_IOR = 1.3333;
 const WATER_LATTICE = 512.0;                                  // metres: every wave repeats exactly on it
-const WATER_SIGMA = vec3f(0.85, 0.68, 1.05);                  // absorption + scattering (1/m)
-const WATER_SCATTER = vec3f(0.012, 0.030, 0.032);             // single-scattering colour of the column
-const WATER_BASE_ALPHA = 0.035;                               // GGX alpha of a calm surface
+const WATER_SIGMA = vec3f(2.40, 1.65, 1.45);                  // deep Baltic river attenuation (1/m)
+const WATER_SCATTER = vec3f(0.011, 0.028, 0.036);             // deep Baltic dark slate-blue-teal column
+const WATER_BASE_ALPHA = 0.012;                               // calm river mirror roughness
 const WATER_SECONDARY_M = 0.75;                               // reaches further than this from the plane skip the mirror
-const WATER_FOAM_M = 0.25;
+const WATER_FOAM_M = 0.22;
 
 struct WaterParams {
   mirrorViewProj : mat4x4f,   // oblique P * V * R, camera-relative
@@ -148,12 +148,12 @@ fn waterVs(@location(0) local: vec3f, @builtin(instance_index) id: u32) -> Water
   return o;
 }
 
-// Integer wave vectors on the lattice (cycles per WATER_LATTICE metres): wavelengths 8.0 m down to 0.31 m.
-// Their headings spread around the westerly wind, so the crests read as wind ripples on a moving river.
+// Prime integer wave vectors on the 512 m lattice (wavelengths 5.2 m down to 0.28 m): fine natural river
+// wind chop without large low-frequency oval blotches or diagonal grid moire.
 fn waterWave(i: u32) -> vec2f {
   let waves = array<vec2f, 10>(
-    vec2f(60.0, 22.0), vec2f(-31.0, 70.0), vec2f(101.0, -45.0), vec2f(150.0, 61.0), vec2f(-97.0, 210.0),
-    vec2f(330.0, 110.0), vec2f(-180.0, 470.0), vec2f(690.0, -260.0), vec2f(420.0, 1050.0), vec2f(1500.0, -700.0));
+    vec2f(89.0, 41.0), vec2f(-53.0, 113.0), vec2f(149.0, -79.0), vec2f(211.0, 103.0), vec2f(-139.0, 263.0),
+    vec2f(353.0, 151.0), vec2f(-227.0, 467.0), vec2f(619.0, -283.0), vec2f(479.0, 977.0), vec2f(1451.0, -733.0));
   return waves[i];
 }
 
@@ -166,15 +166,17 @@ struct Ripples {
 fn waterRipples(p: vec2f, footprint: f32, t: f32) -> Ripples {
   var slope = vec2f(0.0);
   var lost = 0.0;
+  // Gentle organic phase warp breaks long straight wave trains into natural Baltic river ripples.
+  let warp = (waterNoise(p * 0.14) - 0.5) * 1.4;
   for (var i = 0u; i < 10u; i++) {
     let m = waterWave(i);
     let k = m * (2.0 * WATER_PI / WATER_LATTICE);
     let kl = length(k);
     let lambda = 2.0 * WATER_PI / kl;
-    let steep = 0.05 * (0.75 + 0.25 * f32(i & 1u));          // A k, the wave's slope amplitude
+    let steep = mix(0.018, 0.029, f32(i) / 9.0) * (0.78 + 0.22 * f32((i * 3u + 1u) & 3u) / 3.0);
     let keep = clamp(lambda / footprint * 0.25 - 0.5, 0.0, 1.0);  // gone below 2 px, full above 6 px
     // Phase from the integer lattice: exact for any wrapped p, dispersion sqrt(g k) in time.
-    let phase = dot(m, p) * (2.0 * WATER_PI / WATER_LATTICE) - sqrt(9.81 * kl) * t + f32(i) * 1.7;
+    let phase = dot(m, p) * (2.0 * WATER_PI / WATER_LATTICE) + warp - sqrt(9.81 * kl) * t + f32(i) * 1.7;
     slope += (k / kl) * (steep * keep * cos(phase));
     lost += 0.5 * steep * steep * (1.0 - keep * keep);
   }
@@ -246,9 +248,10 @@ fn waterFs(v: WaterOut) -> WaterFrag {
   let rip = waterRipples(wrapped - drift - floor(drift / WATER_LATTICE) * WATER_LATTICE, footprint, t);
   var n = rip.normal;
   if (dot(n, eye) < 0.02) { n = normalize(n + up * (0.02 - dot(n, eye))); }
-  let alpha = sqrt(WATER_BASE_ALPHA * WATER_BASE_ALPHA + 2.0 * rip.lost);
+  let alpha = sqrt(WATER_BASE_ALPHA * WATER_BASE_ALPHA + 0.65 * rip.lost);
   let nv = max(dot(n, eye), 1e-3);
-  let fresnel = waterReflectance(nv);
+  let night = water.misc.z;
+  let fresnel = clamp(waterReflectance(nv) * mix(1.18, 1.40, night) + 0.045 * (1.0 - nv), 0.04, 0.96);
 
   // Reflection: the mirror where it is valid, the sky elsewhere.
   var r = reflect(-eye, n);
@@ -257,32 +260,33 @@ fn waterFs(v: WaterOut) -> WaterFrag {
   var reflected = sky;
   let worldY = pos.y + water.plane.y - water.plane.x;
   if (water.plane.z > 0.5 && abs(worldY - water.plane.y) < WATER_SECONDARY_M) {
-    let reach = clamp(dist * 0.6, 3.0, 80.0);
+    let reach = clamp(dist * 0.55, 4.0, 90.0);
     let q = water.mirrorViewProj * vec4f(pos + r * reach, 1.0);
     if (q.w > 1e-3) {
       let uv = q.xy / q.w * vec2f(0.5, -0.5) + 0.5;
       let edge = 0.01;
       let inside = smoothstep(water.rect.x, water.rect.x + edge, uv.x) * smoothstep(water.rect.y, water.rect.y + edge, uv.y)
         * (1.0 - smoothstep(water.rect.z - edge, water.rect.z, uv.x)) * (1.0 - smoothstep(water.rect.w - edge, water.rect.w, uv.y));
-      // Cone of the rough lobe at the reflected point, in mirror pixels.
-      let cone = alpha * reach / (dist + reach) * water.shift.w;
+      // Cone of the rough lobe at the reflected point, in mirror pixels (kept sharp enough for building & bridge silhouettes).
+      let cone = alpha * reach / (dist + reach) * water.shift.w * 0.34;
       let mip = clamp(log2(max(cone, 1.0)), 0.0, water.misc.x - 1.0);
       let m = textureSampleLevel(mirrorTex, waterSampler, uv, mip);
       reflected = m.rgb * inside + sky * (1.0 - m.a * inside);
     }
   }
 
-  // Sun and moon glints, shadowed by the sun cascades.
+  // Sun and moon glints, shadowed by the sun cascades; shimmering vertical night streetlamp streaks on rippled water.
   let shadow = sunShadow(pos, up, viewDepth);
   let sunE = water.sun.w * waterTransmittance(water.sun.y) * shadow;
   let moonE = water.moon.w * waterTransmittance(water.moon.y);
-  let glint = waterGlint(n, eye, water.sun.xyz, max(alpha, 0.02), sunE) + waterGlint(n, eye, water.moon.xyz, max(alpha, 0.02), moonE);
+  let glint = waterGlint(n, eye, water.sun.xyz, max(alpha, 0.018), sunE) + waterGlint(n, eye, water.moon.xyz, max(alpha, 0.018), moonE);
   var surf : Surface;
   surf.albedo = vec3f(0.0);
-  surf.roughness = clamp(sqrt(alpha) + 0.12, 0.25, 0.6);
-  surf.f0 = vec3f(0.02);
+  surf.roughness = clamp(alpha * 1.4 + 0.075, 0.075, 0.22);
+  surf.f0 = vec3f(0.04);
   surf.metallic = 0.0;
-  let lamps = localLights(pos, n, eye, surf, frag);
+  let nLamp = normalize(vec3f(n.x * 1.35, n.y, n.z * 1.35));
+  let lamps = localLights(pos, nLamp, eye, surf, frag) * 1.65;
 
   // Refraction and absorption from the scene copy.
   let size = vec2i(textureDimensions(sceneDepth));
@@ -291,7 +295,15 @@ fn waterFs(v: WaterOut) -> WaterFrag {
   let depthValid = water.wind.w > 0.5;
   var bottomDepth = textureLoad(sceneDepth, clamp(pixel, vec2i(0), size - 1), 0);
   let thick0 = select(1e3, max(near / max(bottomDepth, 1e-9) - viewDepth, 0.0), depthValid && bottomDepth > 0.0);
-  let bend = n.xz * (min(thick0, 2.0) * 0.06 * water.wind.z / viewDepth);
+  // True riverbed slope tan(theta) = |d(verticalDepth)/d(worldXZ)|: gentle DEM riverbeds (< 0.85) never trigger foam;
+  // only steep granite embankments and bridge piers (> 0.95, ~44+ deg / normal.y < 0.72) produce waterline foam.
+  let vertical0 = thick0 * dist / viewDepth * abs(eye.y);
+  let dPosX = max(length(dpdx(pos.xz)), 0.02);
+  let dPosY = max(length(dpdy(pos.xz)), 0.02);
+  let bedSlope = max(abs(dpdx(vertical0)) / dPosX, abs(dpdy(vertical0)) / dPosY);
+  let steepBank = smoothstep(0.95, 2.2, bedSlope);
+
+  let bend = n.xz * (min(thick0, 2.0) * 0.055 * water.wind.z / viewDepth);
   var tap = clamp(pixel + vec2i(bend), vec2i(0), size - 1);
   bottomDepth = textureLoad(sceneDepth, tap, 0);
   if (depthValid && bottomDepth > frag.z) { tap = clamp(pixel, vec2i(0), size - 1); bottomDepth = textureLoad(sceneDepth, tap, 0); }
@@ -300,20 +312,23 @@ fn waterFs(v: WaterOut) -> WaterFrag {
   let path = thickView * dist / viewDepth;          // along the view ray
   let vertical = path * abs(eye.y);
   let transmit = exp(-WATER_SIGMA * path);
-  let ambient = skyAmbient(up);
+  let skyScale = max(frame.sunColor.w, 0.0) * mix(1.0, 0.16, night);
+  let ambient = skyAmbient(up) * skyScale;
   let lightIn = (ambient + sunE * max(water.sun.y, 0.0) + moonE * max(water.moon.y, 0.0)) / WATER_PI;
   let column = WATER_SCATTER / WATER_SIGMA * lightIn;
   let refracted = behind * transmit + column * (1.0 - transmit);
 
   var color = reflected * fresnel + refracted * (1.0 - fresnel) + glint + lamps;
 
-  // Foam along walls and piers, broken up by advected noise.
-  let foamBand = (1.0 - smoothstep(0.0, WATER_FOAM_M, vertical)) * select(0.0, 1.0, depthValid);
+  // Foam strictly on steep embankments and bridge piers, never on shallow mid-channel riverbeds.
+  let foamBand = (1.0 - smoothstep(0.0, WATER_FOAM_M, vertical)) * select(0.0, 1.0, depthValid) * steepBank;
   let foamNoise = waterNoise((wrapped - drift) * 2.5) * 0.6 + waterNoise((wrapped - drift * 1.3) * 7.0) * 0.4;
-  let foam = foamBand * smoothstep(0.45, 0.75, foamNoise + 0.35 * foamBand);
-  color = mix(color, 0.8 * lightIn * WATER_PI, foam * 0.7);
-  // Soft bank: the surface fades into what is under it over the first 5 cm.
-  color = mix(behind, color, smoothstep(0.0, 0.05, vertical));
+  let foam = foamBand * smoothstep(0.50, 0.80, foamNoise + 0.25 * foamBand);
+  let foamColor = (0.55 * lightIn * WATER_PI) * mix(1.0, 0.28, night);
+  color = mix(color, foamColor, foam * 0.45);
+  // Soft damp bank edge: smoothly feather shallow margins into deep Baltic water without harsh zig-zag seams.
+  let bankWet = behind * mix(vec3f(0.72, 0.75, 0.74), vec3f(1.0), smoothstep(0.0, 0.06, vertical));
+  color = mix(bankWet, color, smoothstep(0.0, 0.12, vertical));
 
   var out : WaterFrag;
   out.color = vec4f(min(aerial(pos, color), vec3f(3e4)), 1.0);

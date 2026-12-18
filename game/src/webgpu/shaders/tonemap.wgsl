@@ -26,8 +26,8 @@ const METER_EV_MIN        : f32 = -12.0;   // log2 luminance of bin 0
 const METER_TRIM_LOW      : f32 = 0.12;
 const METER_TRIM_HIGH     : f32 = 0.868;
 const METER_KEY           : f32 = 0.18;    // middle grey
-const METER_COMPENSATION  : f32 = 0.7;     // share of the distance to middle grey the camera corrects
-const METER_EV_RANGE      : vec2f = vec2f(-3.0, 3.0);   // compensation limits, stops
+const METER_COMPENSATION  : f32 = 0.58;    // share of the distance to middle grey the camera corrects
+const METER_EV_RANGE      : vec2f = vec2f(-3.0, 1.42);  // compensation limits, stops (keeps night crisp & moody)
 const METER_BRIGHTEN_RATE : f32 = 1.4;     // 1/s, scene got darker: open up slowly
 const METER_DARKEN_RATE   : f32 = 3.0;     // 1/s, scene got brighter: stop down fast
 
@@ -35,7 +35,7 @@ const AGX_MIN_EV   : f32 = -12.47393;
 const AGX_MAX_EV   : f32 = 4.026069;
 const AGX_LUT_SIZE : f32 = 40.0;
 const BLOOM_LEVELS : f32 = 4.0;
-const BLOOM_MIX    : f32 = 0.5;            // share of the chain average added to the image
+const BLOOM_MIX    : f32 = 0.22;           // restrained cinematic film halo (never washes out roads)
 
 var<workgroup> bins : array<atomic<u32>, 96>;
 var<workgroup> total : atomic<u32>;

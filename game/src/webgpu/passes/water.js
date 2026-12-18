@@ -152,12 +152,29 @@ export function screenBox(points, viewProj) {
     m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13],
     m[3] * x + m[7] * y + m[11] * z + m[15]]);
   // Off screen when every corner is outside the same side plane or behind the camera.
-  const outside = [([x, , w]) => x < -w, ([x, , w]) => x > w, ([, y, w]) => y < -w, ([, y, w]) => y > w, ([, , w]) => w <= 1e-4];
+  const eps = 1e-4;
+  const outside = [([x, , w]) => x < -w, ([x, , w]) => x > w, ([, y, w]) => y < -w, ([, y, w]) => y > w, ([, , w]) => w <= eps];
   if (outside.some((test) => clip.every(test))) return null;
-  // A corner behind the camera with others in front: the projected box can be anywhere, so take the whole screen.
-  if (clip.some(([, , w]) => w <= 1e-4)) return [0, 0, 1, 1];
+  let visible = clip;
+  if (clip.some(([, , w]) => w <= eps)) {
+    // Clip the 12 edges of an 8-corner AABB against w = eps so a river extending behind the camera keeps a tight scissor.
+    if (clip.length !== 8) return [0, 0, 1, 1];
+    visible = [];
+    for (let i = 0; i < 8; i++) {
+      if (clip[i][2] > eps) visible.push(clip[i]);
+      for (const bit of [1, 2, 4]) {
+        if (i & bit) continue;
+        const a = clip[i], b = clip[i | bit];
+        if ((a[2] > eps) !== (b[2] > eps)) {
+          const t = (eps - a[2]) / (b[2] - a[2]);
+          visible.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), eps]);
+        }
+      }
+    }
+    if (!visible.length) return null;
+  }
   let u0 = Infinity, v0 = Infinity, u1 = -Infinity, v1 = -Infinity;
-  for (const [x, y, w] of clip) {
+  for (const [x, y, w] of visible) {
     const u = (x / w) * 0.5 + 0.5, v = 0.5 - (y / w) * 0.5;
     u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v);
   }

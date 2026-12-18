@@ -57,32 +57,38 @@ fn localLights(posCam: vec3f, nrm: vec3f, v: vec3f, mat: Surface, frag: vec4f) -
     let nl = dot(n, l);
     if (nl <= 0.0) { continue; }
 
-    // Windowed inverse square, 0.5 m minimum distance (the luminaire's size).
+    // Windowed inverse square with softened luminaire core (prevents blown-out flares near poles/embankments).
     let w = saturate(1.0 - (d2 * d2) / (range * range * range * range));
     let code = (light.packed >> 4u) & 0xfffu;
     let classId = light.packed & 0xfu;
-    // Spot profile: street optics cut off above the horizontal, floodlights aim up, and vehicle headlights
+    // Spot profile: cut-off street optics pool warmly onto roads, floodlights aim up, and vehicle headlights
     // (LIGHT_FLAG_VEHICLE | LIGHT_FLAG_SPOT) cast a dipped forward cone along their 6-bit packed yaw.
     let up = classId == 8u || classId == 9u;
     let c = select(l.y, -l.y, up);
-    let ySpot = select(smoothstep(0.0, 0.55, c), smoothstep(0.45, 0.8, c), up);
+    let ySpot = select(smoothstep(0.16, 0.72, c), smoothstep(0.45, 0.8, c), up);
+    let isVeh = (light.packed & LIGHT_FLAG_VEHICLE) != 0u;
     let isVehSpot = (light.packed & (LIGHT_FLAG_VEHICLE | LIGHT_FLAG_SPOT)) == (LIGHT_FLAG_VEHICLE | LIGHT_FLAG_SPOT);
     let yawCode = ((light.packed >> 26u) & 0x3cu) | ((light.packed >> 25u) & 0x2u) | ((light.packed >> 24u) & 0x1u);
     let yawAngle = f32(yawCode) * (6.2831853 / 64.0);
     let beamDir = vec3f(cos(yawAngle) * 0.988, -0.154, sin(yawAngle) * 0.988);
     let headSpot = smoothstep(0.70, 0.95, dot(-l, beamDir));
     let spot = select(1.0, select(ySpot, headSpot, isVehSpot), (light.packed & LIGHT_FLAG_SPOT) != 0u);
-    let radiant = exp2((f32(code) - 2048.0) / 128.0) * w * w / max(d2, 0.25) * spot;
+    let lampGain = select(0.32, 0.58, isVeh);
+    let coreD2 = select(d2 + 4.5, max(d2, 0.5), isVeh);
+    let radiant = exp2((f32(code) - 2048.0) / 128.0) * lampGain * w * w / coreD2 * spot;
     if (radiant <= 0.0) { continue; }
 
     let h = normalize(l + v);
     let nh = saturate(dot(n, h));
     let vh = saturate(dot(v, h));
-    let f = mat.f0 + (vec3f(1.0) - mat.f0) * pow(1.0 - vh, 5.0);
+    let omv = 1.0 - vh;
+    let omv2 = omv * omv;
+    let f = mat.f0 + (vec3f(1.0) - mat.f0) * (omv2 * omv2 * omv);
     let dd = nh * nh * (a2 - 1.0) + 1.0;
-    let ndf = a2 / (3.14159265 * dd * dd);
-    let vis = 0.5 / (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2));
-    sum += ((vec3f(1.0) - f) * diffuseColor + f * (ndf * vis)) * palette[classId] * (radiant * nl);
+    let ndf = a2 / (3.14159265 * max(dd * dd, 1e-6));
+    let vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
+    let specTerm = min(ndf * vis, 6.0);
+    sum += ((vec3f(1.0) - f) * diffuseColor + f * specTerm) * palette[classId] * (radiant * nl);
   }
   return sum;
 }

@@ -15,8 +15,9 @@
 @group(0) @binding(4) var linearClamp : sampler;
 @group(0) @binding(5) var<storage, read> exposure : Exposure;
 
-const BLOOM_THRESHOLD : f32 = 1.6;   // exposed luminance where bloom starts in full
-const BLOOM_KNEE      : f32 = 0.8;   // soft ramp width below the threshold
+const BLOOM_THRESHOLD : f32 = 2.2;   // exposed luminance where cinematic bloom starts in full
+const BLOOM_KNEE      : f32 = 0.6;   // soft ramp width below the threshold
+const BLOOM_CAP       : f32 = 8.0;   // soft compression ceiling on exposed excess so lamps stay tight halos
 
 fn bloomLuma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 
@@ -45,7 +46,9 @@ fn prefilter(@builtin(global_invocation_id) gid: vec3u) {
   let c = sum / weight;
   let l = bloomLuma(c) * scale;
   let soft = clamp(l - BLOOM_THRESHOLD + BLOOM_KNEE, 0.0, 2.0 * BLOOM_KNEE);
-  let keep = max(soft * soft / (4.0 * BLOOM_KNEE), l - BLOOM_THRESHOLD) / max(l, 1e-4);
+  let excess = max(soft * soft / (4.0 * BLOOM_KNEE), l - BLOOM_THRESHOLD);
+  let compressed = excess / (1.0 + excess / BLOOM_CAP);
+  let keep = compressed / max(l, 1e-4);
   textureStore(bloomDst, gid.xy, vec4f(c * keep, 1.0));
 }
 

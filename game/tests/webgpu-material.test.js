@@ -235,3 +235,12 @@ test('shader-lib composes common + samples + lighting + material with zero dupli
   const water = lib.compose({name: 'water'}, {include: ['common', 'sky-sample', 'shadow-sample', 'cluster-sample']});
   assert.ok(water.modules.includes('surface-fallback'), 'water keeps surface-fallback');
 });
+
+test('material.wgsl and lighting.wgsl preserve Vilnius Baroque pastels, structured far windows and warm courtyard bounce', async () => {
+  const mat = stripComments(await readShader('material'));
+  const lit = stripComments(await readShader('lighting'));
+  assert.match(mat, /fn matBaroqueTint\(/);
+  assert.match(mat, /farSpeckle/);
+  assert.match(lit, /canyonBounce/);
+  assert.match(lit, /sunTint/);
+});

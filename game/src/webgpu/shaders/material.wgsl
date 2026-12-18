@@ -235,9 +235,9 @@ fn matProcedural(family: u32, q: vec2f, fw: f32, seed: f32) -> MatTex {
       let fade = 1.0 - smoothstep(0.01, 0.06, fw);
       let barrel = cos(6.2831853 * w);
       t.albedo = vec3f(0.50, 0.19, 0.09) * (0.8 + 0.35 * id) * (0.9 + 0.2 * fine.x);
-      t.nrm = vec2f(-sin(6.2831853 * w) * 0.55, 0.12 - (1.0 - smoothstep(0.0, 0.08, course)) * 0.7) * fade;
-      t.rough = 0.72;
-      t.ao = mix(1.0, 0.55 + 0.45 * smoothstep(-1.0, 0.4, barrel) * smoothstep(0.0, 0.25, course), fade);
+      t.nrm = vec2f(-sin(6.2831853 * w) * 0.68, 0.14 - (1.0 - smoothstep(0.0, 0.08, course)) * 0.82) * fade;
+      t.rough = 0.68;
+      t.ao = mix(1.0, 0.50 + 0.50 * smoothstep(-1.0, 0.4, barrel) * smoothstep(0.0, 0.25, course), fade);
     }
     case MATF_METAL: {
       t.albedo = vec3f(0.6, 0.61, 0.63) * (0.95 + 0.1 * matNoise(vec2f(q.x * 40.0, q.y * 0.5)));
@@ -252,11 +252,11 @@ fn matProcedural(family: u32, q: vec2f, fw: f32, seed: f32) -> MatTex {
     case MATF_SETTS: {
       // Granite setts, 0.1 x 0.1 m in offset rows, domed faces and deep sand joints.
       let b = matBlocks(q, vec2f(0.1, 0.1), 0.5);
-      let j = matJoint(b, 0.014, 0.03, fw);
-      t.albedo = mix(vec3f(0.29, 0.28, 0.27) * (0.7 + 0.6 * b.id), vec3f(0.17, 0.15, 0.12), j.x);
-      t.nrm = t.nrm + j.yz;
-      t.rough = mix(0.62, 0.95, j.x);
-      t.ao = 1.0 - 0.6 * j.x;
+      let j = matJoint(b, 0.014, 0.032, fw);
+      t.albedo = mix(vec3f(0.30, 0.28, 0.26) * (0.68 + 0.64 * b.id), vec3f(0.15, 0.13, 0.11), j.x);
+      t.nrm = t.nrm + j.yz * 1.25;
+      t.rough = mix(0.54, 0.95, j.x);
+      t.ao = 1.0 - 0.65 * j.x;
     }
     case MATF_PAVING: {
       let b = matBlocks(q, vec2f(0.4, 0.4), 0.0);
@@ -357,8 +357,36 @@ fn matBand(h: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
   return smoothstep(a, b, h) * (1.0 - smoothstep(c, d, h));
 }
 
-// Lit share of a window class: activityMap when the pass supplies it, else Tyaicoon's lightState curves by hour
-// (frame.time.y, minute of day; 0 = unknown, then the share follows the night factor). x upper floors, y ground.
+// Authentic Vilnius Old Town Baroque pastel plaster palette (linear Rec.709): warm ochre, ivory cream, pale
+// terracotta, sandstone buff, soft apricot, muted sage, lime parchment and warm peach-ochre.
+fn matBaroqueTint(seed: f32) -> vec3f {
+  let pal = array<vec3f, 8>(
+    vec3f(0.73, 0.53, 0.27),  // warm Vilnius ochre
+    vec3f(0.79, 0.71, 0.56),  // Baroque ivory cream
+    vec3f(0.68, 0.38, 0.25),  // pale terracotta
+    vec3f(0.69, 0.56, 0.39),  // warm sandstone buff
+    vec3f(0.73, 0.46, 0.24),  // soft Baroque apricot
+    vec3f(0.52, 0.57, 0.43),  // muted historic sage
+    vec3f(0.76, 0.68, 0.54),  // warm lime parchment
+    vec3f(0.70, 0.44, 0.30)); // warm Senamiestis peach-terracotta
+  let idx = min(u32(floor(fract(seed) * 8.0)), 7u);
+  return pal[idx];
+}
+
+// Subtle warm mineral stone/render variation for outer-district weathered plaster and massing (no pink panel blocks).
+fn matMineralTint(seed: f32) -> vec3f {
+  let pal = array<vec3f, 4>(
+    vec3f(0.66, 0.62, 0.54),  // warm limestone
+    vec3f(0.60, 0.58, 0.52),  // weathered sand render
+    vec3f(0.70, 0.66, 0.58),  // pale cream plaster
+    vec3f(0.56, 0.54, 0.49)); // warm grey mineral concrete
+  let idx = min(u32(floor(fract(seed) * 4.0)), 3u);
+  return pal[idx];
+}
+
+// Lit share of a window class: activityMap when the pass supplies it, else calibrated Vilnius occupancy curves by hour
+// (frame.time.y, minute of day; 0 = unknown, then the share follows the night factor). Target ~30-45% selective lit
+// apartments/heritage rooms and ~20-30% late-evening office suites so facades read as crisp silhouettes with jewel lights.
 fn matOccupancy(cls: u32, activity: vec4f, night: f32) -> vec2f {
   if (activity.x >= 0.0) { return activity.xy; }
   let minute = frame.time.y;
@@ -368,19 +396,19 @@ fn matOccupancy(cls: u32, activity: vec4f, night: f32) -> vec2f {
   var ground : f32;
   switch cls {
     case WIN_OFFICE: {
-      upper = select(0.24 + 0.36 * night, 0.14 + 0.72 * matBand(h, 5.6, 8.5, 18.0, 23.0), known);
-      ground = select(0.78, 0.10 + 0.80 * matBand(h, 6.0, 9.0, 20.5, 23.5), known);
+      upper = select(0.14 + 0.18 * night, 0.14 + 0.38 * matBand(h, 6.0, 9.0, 18.0, 23.8), known);
+      ground = select(0.52, 0.08 + 0.54 * matBand(h, 6.5, 9.0, 20.5, 23.8), known);
     }
     case WIN_INDUSTRIAL: {
-      upper = select(0.12, 0.05 + 0.65 * matBand(h, 5.5, 8.0, 17.0, 21.0), known);
+      upper = select(0.10, 0.04 + 0.45 * matBand(h, 5.5, 8.0, 17.0, 21.0), known);
       ground = upper;
     }
     case WIN_HERITAGE: {
-      upper = select(0.08 + 0.36 * night, 0.05 + 0.35 * matBand(h, 4.7, 7.0, 8.0, 10.0) + 0.55 * matBand(h, 15.0, 18.0, 22.0, 24.5), known);
-      ground = select(0.8, 0.025 + 0.85 * matBand(h, 6.0, 9.0, 20.0, 23.0), known);
+      upper = select(0.08 + 0.28 * night, 0.06 + 0.24 * matBand(h, 5.0, 7.2, 8.2, 10.0) + 0.34 * matBand(h, 15.5, 18.5, 21.8, 24.5), known);
+      ground = select(0.56, 0.04 + 0.56 * matBand(h, 6.5, 9.0, 21.0, 24.0), known);
     }
     default: {
-      upper = select(0.06 + 0.44 * night, 0.055 + 0.43 * matBand(h, 4.7, 7.0, 8.0, 10.0) + 0.72 * matBand(h, 15.0, 18.0, 21.5, 24.0), known);
+      upper = select(0.06 + 0.30 * night, 0.05 + 0.26 * matBand(h, 5.0, 7.2, 8.2, 10.0) + 0.38 * matBand(h, 15.5, 18.5, 21.5, 24.2), known);
       ground = upper;
     }
   }
@@ -474,26 +502,42 @@ fn surfaceAt(i: SurfaceInput) -> Surface {
   let wall = abs(ng.y) < 0.35;
   let hag = select(i.heightAG, 1.0e3, i.heightAG >= MAT_HEIGHT_UNKNOWN);
 
-  // Base layer. Preserve natural scan chroma when vertex tint is near-white (untinted roofs/brick).
+  // Base layer. Preserve natural vertex tints AND restore authentic Vilnius Baroque pastel plaster tints when
+  // Tyaicoon's fabric:wall meshes carry neutral white vertex colors (their pastel palette lived in the 2D canvas map).
   let tintChroma = max(i.tint.r, max(i.tint.g, i.tint.b)) - min(i.tint.r, min(i.tint.g, i.tint.b));
-  let tintActive = m.tintMix * smoothstep(0.01, 0.08, tintChroma + abs(matLuma(i.tint) - 1.0));
+  let tintActive = m.tintMix * smoothstep(0.01, 0.07, tintChroma + abs(matLuma(i.tint) - 1.0));
+  var baseMean = matFamilyLuma(pay.family);
   var t : MatTex;
   if (textured) {
     let uv = vec2f(q.x, -q.y) / tile;
     t = matSample(tier1k, m.layer & LAYER_INDEX_MASK, uv, vec2f(dqx.x, -dqx.y) / tile, vec2f(dqy.x, -dqy.y) / tile);
-    if (tintActive > 0.001) {
-      let mean = matMeanLuma(tier1k, m.layer & LAYER_INDEX_MASK);
-      t.albedo = mix(t.albedo, i.tint * (matLuma(t.albedo) / mean) * 0.94, tintActive);
-    }
+    baseMean = matMeanLuma(tier1k, m.layer & LAYER_INDEX_MASK);
   } else {
     t = matProcedural(pay.family, q, fw, seed);
-    if (tintActive > 0.001) {
-      t.albedo = mix(t.albedo, i.tint * (matLuma(t.albedo) / matFamilyLuma(pay.family)) * 0.94, tintActive);
-    }
+  }
+  let texRelLuma = clamp(matLuma(t.albedo) / baseMean, 0.45, 1.45);
+  if (tintActive > 0.001) {
+    t.albedo = mix(t.albedo, i.tint * texRelLuma * 0.96, tintActive);
+  }
+  let hasChroma = smoothstep(0.015, 0.06, tintChroma);
+  if (pay.family == MATF_PLASTER && wall && m.tintMix >= 0.5 && hasChroma < 0.95) {
+    let palSeed = select(matHash2(floor(world.xz / 14.0)), matHashU(i.featureKey, 0x3b7u), i.featureKey != 0u);
+    let wallPal = select(matMineralTint(palSeed), matBaroqueTint(palSeed), i.slot == 1u);
+    let tintVal = mix(1.0, clamp(matLuma(i.tint), 0.72, 1.08), tintActive);
+    let baroque = wallPal * (texRelLuma * tintVal * 0.96);
+    t.albedo = mix(t.albedo, baroque, (1.0 - hasChroma) * select(0.55, 0.90, i.slot == 1u));
+  }
+  if (pay.family == MATF_ROOF_TILE) {
+    // Subtle per-building terracotta clay variation (deep burnt sienna to warm sunlit clay) and crisp tile relief.
+    let roofVar = mix(vec3f(0.88, 0.82, 0.78), vec3f(1.14, 1.00, 0.86), seed);
+    t.albedo *= roofVar;
+    t.nrm *= 1.24;
+  } else if (pay.family == MATF_SETTS) {
+    t.nrm *= 1.24;
   }
   // Large-scale tone breakup (7 m and 31 m) so wide walls and squares never read as one repeat.
   let tone = matNoise(q * 0.143 + seed * 13.0) * 0.6 + matNoise(q * 0.032 + seed * 5.0) * 0.4;
-  t.albedo *= 0.9 + 0.2 * tone;
+  t.albedo *= 0.91 + 0.18 * tone;
   t.rough = clamp(t.rough + m.roughness + (tone - 0.5) * 0.08, 0.02, 1.0);
 
   var metallic = pay.metallic;
@@ -527,13 +571,13 @@ fn surfaceAt(i: SurfaceInput) -> Surface {
     let rib = 1.0 - smoothstep(0.012, 0.012 + fw, d);
     let shoulder = (1.0 - smoothstep(0.012, 0.03, d)) * (1.0 - smoothstep(0.02, 0.08, fw));
     let can = matNoiseD(vec2f(q.x / 0.53, q.y * 0.6) * vec2f(4.0, 1.0));
-    nt = nt * 0.3 + vec2f(select(-1.0, 1.0, s > 0.5) * shoulder * 0.9 + can.y * 0.03, can.z * 0.01);
-    cavity *= 1.0 - 0.35 * shoulder;
+    nt = nt * 0.3 + vec2f(select(-1.0, 1.0, s > 0.5) * shoulder * 1.05 + can.y * 0.035, can.z * 0.012);
+    cavity *= 1.0 - 0.38 * shoulder;
     let isCopper = (w8 & WEATHER_VERDIGRIS) != 0u;
-    let metal = select(vec3f(0.62, 0.63, 0.65), vec3f(0.72, 0.42, 0.30), isCopper);
-    albedo = metal * (0.85 + 0.3 * matLuma(t.albedo)) * (1.0 + 0.15 * rib);
+    let metal = select(vec3f(0.62, 0.63, 0.65), vec3f(0.75, 0.43, 0.30), isCopper);
+    albedo = metal * (0.85 + 0.3 * matLuma(t.albedo)) * (1.0 + 0.16 * rib);
     metallic = 1.0;
-    rough = clamp(select(0.42, 0.38, isCopper) + 0.15 * (tone - 0.5), 0.2, 0.7);
+    rough = clamp(select(0.38, 0.32, isCopper) + 0.14 * (tone - 0.5), 0.16, 0.65);
   }
   if ((w8 & WEATHER_VERDIGRIS) != 0u) {
     // Copper patina: green where rain and air reach it (upper slopes, streaks down from the seams), dark
@@ -571,15 +615,15 @@ fn surfaceAt(i: SurfaceInput) -> Surface {
     // Rain tracks: narrow dark streaks hanging from every horizontal ledge (floor lines, sills) and the top.
     let col = matNoise(vec2f(q.x * 2.3, q.y * 0.18 + seed * 9.0));
     let fineS = matNoise(vec2f(q.x * 11.0, q.y * 0.5));
-    let s = smoothstep(0.55, 0.9, col * 0.7 + fineS * 0.45) * weather;
-    albedo *= 1.0 - 0.28 * s;
+    let s = smoothstep(0.58, 0.92, col * 0.7 + fineS * 0.45) * weather;
+    albedo *= 1.0 - 0.21 * s;
     rough = min(rough + 0.05 * s, 1.0);
   }
   if ((w8 & WEATHER_SOOT) != 0u && wall) {
-    // Traffic soot and splash-back: the lowest metres darken, a noisy edge under 0.8 m, fading by 4 m.
+    // Traffic soot and splash-back: the lowest metres darken warmly, fading by 4 m.
     let n = matNoise(q * vec2f(1.3, 3.0));
     let soot = (1.0 - smoothstep(0.3, 4.0 + 1.5 * n, hag)) * weather;
-    albedo *= mix(vec3f(1.0), vec3f(0.72, 0.70, 0.68), soot);
+    albedo *= mix(vec3f(1.0), vec3f(0.77, 0.73, 0.68), soot);
   }
   if (wall && hag < 1.2) {
     // Splash-back and damp: every wall material darkens and wets in its bottom 0.8 m.
@@ -629,23 +673,24 @@ fn surfaceAt(i: SurfaceInput) -> Surface {
     rough = mix(mix(0.035, 0.14, spandrel), 0.35, mull.x);
     nt = jitter * 0.03 * (1.0 - mull.x) + mull.yz * 0.6;
     cavity = 1.0 - 0.3 * mull.x;
-    // Night: office floors lit in realistic tenant zones (3-5 module office suites), blinds, warm ground-floor lobby/retail.
+    // Night: selective office suites, blinds, dark spandrels, warm ground-floor lobby/retail.
     let lobby = abs(floorIdx) < 0.5 && i.heightAG < MAT_HEIGHT_UNKNOWN;
     let occ = matOccupancy(WIN_OFFICE, i.activity, night);
-    let share = select(occ.x, occ.y, lobby);
+    let share = clamp(select(occ.x, occ.y, lobby) * (0.75 + 0.5 * seed), 0.0, 0.85);
     let suite = floor(b.cell.x / 4.0);
     let floorHash = matHashU(i.featureKey, u32(i32(floorIdx) + 4096));
     let suiteHash = matHashU(i.featureKey ^ u32(i32(suite) * 3571 + 1024), u32(i32(floorIdx) + 4096));
-    let floorLit = select(0.0, 1.0, lobby || floorHash < clamp(share * 0.85, 0.0, 1.0) || suiteHash < clamp(share * 0.65, 0.0, 1.0));
-    let blind = select(1.0, 0.28, !lobby && matHash2(b.cell + vec2f(41.0, 7.0)) < 0.22);
+    let floorLit = select(0.0, 1.0, lobby || floorHash < share * 0.45 || suiteHash < share * 0.58);
+    let blind = select(1.0, 0.24, !lobby && matHash2(b.cell + vec2f(41.0, 7.0)) < 0.28);
     let vt = vec3f(dot(-normalize(i.posCam), tw), dot(-normalize(i.posCam), bw), dot(-normalize(i.posCam), nf));
     let paneHalf = vec2f(0.75, 0.38 * storey);
     let room = matRoom(vec2f(local.x, (local.y - 0.24) / 0.76), -vt * vec3f(1.0, paneHalf.x / paneHalf.y, 1.0), 8.0, matHash2(b.cell));
     let on = floorLit * blind * (1.0 - spandrel) * (1.0 - mull.x) * smoothstep(0.0, 0.5, night - 0.25 * matHashU(i.featureKey, 9u));
-    let far = smoothstep(0.08, 0.35, fw);   // whole storeys collapse to their average when under a pixel
-    let lit = mix(on * room, share * 0.76 * 0.9, far) * smoothstep(0.0, 0.5, night) * select(1.0, 1.25, lobby);
+    let far = smoothstep(0.25, 0.85, fw);   // preserve individual lit suites out to skyline distances
+    let farBand = select(0.18, 0.95, floorHash < share * 0.95) * (1.0 - spandrel * 0.75);
+    let lit = mix(on * room, share * 0.34 * farBand, far) * smoothstep(0.0, 0.5, night) * select(1.0, 1.15, lobby);
     let glassCol = select(matWindowColor(WIN_OFFICE, matHash2(b.cell)), matWindowColor(WIN_HERITAGE, matHash2(b.cell) * 0.5), lobby);
-    emissive += glassCol * (lit * 1.15);
+    emissive += glassCol * (lit * 0.78);
   } else if (m.emissive == EMISSIVE_WINDOW_MASK && pay.window != WIN_NONE && wall && (i.flags & VT_FLAG_WINDOW_MASK) != 0u) {
     let lay = matLayout(pay.window);
     let hy = select(q.y, hag, i.heightAG < MAT_HEIGHT_UNKNOWN);
@@ -670,7 +715,7 @@ fn surfaceAt(i: SurfaceInput) -> Surface {
     let glass = rawGlass * (1.0 - sash);
     let euclidD = length(max(d, vec2f(0.0)));
     let reveal = (1.0 - smoothstep(0.0, 0.14, euclidD)) * (1.0 - inside);
-    let far = smoothstep(0.06 * lay.bay, 0.22 * lay.bay, fw);
+    let far = smoothstep(0.28 * lay.bay, 0.78 * lay.bay, fw);
     let area = size.x * size.y / (lay.bay * lay.storey);
     // Loggias on Soviet panel blocks: some bays are recessed balconies, deep in shade.
     let loggia = select(0.0, 1.0, pay.window == WIN_PANEL && matHashU(i.featureKey, u32(i32(cell.x) + 777)) < 0.3)
@@ -679,23 +724,27 @@ fn surfaceAt(i: SurfaceInput) -> Surface {
     let r1 = matHashU(i.featureKey, u32(i32(cell.x) * 131 + i32(cell.y) * 7919 + 65536));
     let r2 = fract(r1 * 97.31 + 0.13);
     let occ = matOccupancy(pay.window, i.activity, night);
-    let share = select(occ.x, occ.y, ground);
+    let share = clamp(select(occ.x, occ.y, ground) * (0.72 + 0.56 * seed), 0.0, 0.80);
     // Rooms switch on one by one through dusk instead of all at once.
     let on = select(0.0, 1.0, r1 < share) * smoothstep(r2 * 0.6, r2 * 0.6 + 0.25, night);
     let lu = vec2f(lx, ly) / size + 0.5;
     let vt = vec3f(dot(-normalize(i.posCam), tw), dot(-normalize(i.posCam), bw), dot(-normalize(i.posCam), nf));
-    let curtain = select(1.0, mix(0.45, 1.0, smoothstep(0.35, 0.65, lu.y + 0.3 * r2)), r2 > 0.7);
-    let room = matRoom(lu, -vt * vec3f(1.0, half.x / half.y, 1.0), lay.depth, r2) * curtain * (0.55 + 0.6 * r2);
+    let curtain = select(1.0, mix(0.42, 1.0, smoothstep(0.35, 0.65, lu.y + 0.3 * r2)), r2 > 0.65);
+    let room = matRoom(lu, -vt * vec3f(1.0, half.x / half.y, 1.0), lay.depth, r2) * curtain * (0.38 + 0.82 * r2 * r2);
     let col = matWindowColor(select(pay.window, WIN_OFFICE, ground && pay.window == WIN_OFFICE), r2);
     let near = on * room * glass;
-    let farLit = share * area * 0.75 * smoothstep(0.0, 0.6, night);
-    let lit = mix(near, farLit, far) * select(1.0, 1.35, ground);
-    emissive += col * (lit * 1.15);
+    // Distant skyline blocks keep dark masonry silhouettes speckled with selective warm window clusters (never solid glowing boxes).
+    let farCell = vec2f(floor(xo / (lay.bay * 2.0)), floor(hy / (lay.storey * 1.5)));
+    let farHash = matHashU(i.featureKey, u32(i32(farCell.x) * 193 + i32(farCell.y) * 6151 + 12345));
+    let farSpeckle = smoothstep(1.0 - share * 1.25, 1.0 - share * 0.25, farHash);
+    let farLit = share * area * 0.26 * (0.28 + 1.15 * farSpeckle) * smoothstep(0.0, 0.6, night);
+    let lit = mix(near, farLit, far) * select(1.0, 1.18, ground);
+    emissive += col * (lit * 0.82);
     // Tight physical spill onto the window reveal and sill (Euclidean falloff, stronger on bottom sill, no boxy halo).
     let sillBias = select(0.55, 1.0, ly < 0.0);
-    let spillRange = select(0.065, 0.11, ly < 0.0);
-    let bleed = on * (1.0 - far) * exp(-euclidD / spillRange) * sillBias * (1.0 - inside) * (1.0 + 0.5 * loggia);
-    emissive += albedo * col * (bleed * 0.12);
+    let spillRange = select(0.055, 0.095, ly < 0.0);
+    let bleed = on * (1.0 - far) * exp(-euclidD / spillRange) * sillBias * (1.0 - inside) * (1.0 + 0.4 * loggia);
+    emissive += albedo * col * (bleed * 0.055);
 
     // Daylight look: dark interior behind reflective glass, painted frames, shadowed reveals, darker loggias.
     let glassMix = mix(glass, area * 0.85, far);
@@ -714,8 +763,8 @@ fn surfaceAt(i: SurfaceInput) -> Surface {
   }
 
   // Facade wash (activityMap z) at night: floodlit landmark and shop facades.
-  emissive += albedo * vec3f(1.6, 1.0, 0.55) * (max(i.activity.z, 0.0) * night * 0.6);
-  if (m.emissive == EMISSIVE_LAMP_HEAD) { emissive += i.tint * mix(0.15, 6.0, night); }
+  emissive += albedo * vec3f(1.6, 1.0, 0.55) * (max(i.activity.z, 0.0) * night * 0.45);
+  if (m.emissive == EMISSIVE_LAMP_HEAD) { emissive += i.tint * mix(0.15, 3.6, night); }
   if (i.slot == MATERIAL_SLOT_COUNT - 1u) { emissive = albedo; albedo = vec3f(0.0); }
 
   // Snow (frame.time.w): uneven wind-drifted accumulation on up-facing roofs/streets, preserving micro-relief and sparkles.

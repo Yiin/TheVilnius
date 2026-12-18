@@ -280,3 +280,12 @@ test('exposure: the meter converges, day stays brighter than night, and dark sce
   const brighten = adapt(dayEv, night, 0.5) - dayEv, darken = adapt(nightEv, day, 0.5) - nightEv;
   assert.ok(Math.abs(darken) > Math.abs(brighten), 'stops down faster than it opens up');
 });
+
+test('bloom and night exposure caps stay restrained to prevent blown-out night halos', async () => {
+  const bloom = await readShader('bloom');
+  const tone = await readShader('tonemap');
+  assert.ok(wgslConst(bloom, 'BLOOM_THRESHOLD') >= 2.0, 'threshold above normal roads and facades');
+  assert.ok(wgslConst(bloom, 'BLOOM_CAP') > 0 && wgslConst(bloom, 'BLOOM_CAP') <= 12.0, 'soft highlight cap in prefilter');
+  assert.ok(wgslConst(tone, 'BLOOM_MIX') <= 0.25, 'tasteful filmic bloom mix');
+  assert.ok(wgslConst(tone, 'METER_EV_RANGE')[1] <= 1.5, 'night auto-exposure stays moody');
+});
