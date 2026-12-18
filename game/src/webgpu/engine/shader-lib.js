@@ -3,8 +3,8 @@
 // ground) followed by the entry file. Each module appears once; a pass picks the subset it needs, order kept.
 // Errors map back to module and line through the "// @module <name>" markers.
 //
-// Sources load by name from game/src/webgpu/shaders/<name>.wgsl. In the browser, Vite turns the dynamic
-// `new URL()` below into a glob of the shader files; Node tests pass their own `read`.
+// Sources load by name from game/src/webgpu/shaders/<name>.wgsl. In the browser, shader-sources.js globs the shader
+// files through Vite; Node tests pass their own `read`.
 
 import {SHADER_MODULE_ORDER} from './contract.js';
 
@@ -23,12 +23,10 @@ export const SURFACE_FALLBACK = `struct Surface {
 
 const MARKER = '// @module ';
 
-export const shaderUrl = (name) => new URL(`../shaders/${name}.wgsl`, import.meta.url);
+/** read(name) over a glob map ({'../shaders/<name>.wgsl': text}): the text, or null for a module without a file. */
+export const readFromSources = (sources) => async (name) => sources[`../shaders/${name}.wgsl`] ?? null;
 
-async function fetchText(url) {
-  const response = await fetch(url);
-  return response.ok ? response.text() : null;
-}
+const readBundled = async (name) => readFromSources((await import('./shader-sources.js')).SHADER_SOURCES)(name);
 
 const declares = (code, kind, name) => new RegExp(`\\b${kind}\\s+${name}\\b`).test(stripComments(code));
 export const stripComments = (code) => code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
@@ -87,7 +85,7 @@ export function composeShader({entry, entryName = 'entry', modules, include = MO
  * load(names) preloads; compose() is synchronous over loaded sources; createModule() compiles and reports
  * errors with module-relative lines.
  */
-export function createShaderLib({read = (name) => fetchText(shaderUrl(name)), log = console} = {}) {
+export function createShaderLib({read = readBundled, log = console} = {}) {
   const sources = new Map();
 
   async function loadOne(name) {
